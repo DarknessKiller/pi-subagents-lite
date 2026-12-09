@@ -1,27 +1,18 @@
 /**
  * disable-default-agents.test.ts — Tests for the disableDefaultAgents setting.
- *
- * Verifies:
- *   - When disableDefaultAgents is true, registerAgents skips DEFAULT_AGENTS
- *   - When disableDefaultAgents is false (default), DEFAULT_AGENTS are included
- *   - discoverNewAgents respects the setting
- *   - User agents overriding a default by name still work when setting is on
- *   - getConfig falls back to generic config when defaults disabled and no user agents
  */
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach } from "vite-plus/test";
 import {
   registerAgents,
   getAvailableTypes,
-  resolveType,
   getAgentConfig,
   setAgentScanDirs,
   discoverNewAgents,
   getConfig,
 } from "../../src/agents/agent-types.js";
-import { DEFAULT_AGENTS } from "../../src/agents/default-agents.js";
 import type { AgentConfig } from "../../src/agents/types.js";
-import { makeAgentMd, tempDirWithFiles } from "../fixtures.ts";
+import { makeAgentMd, tempDirWithFiles } from "../fixtures.js";
 
 /* ------------------------------------------------------------------ */
 /*  registerAgents with disableDefaultAgents                          */
@@ -90,9 +81,10 @@ describe("discoverNewAgents — disableDefaultAgents", () => {
   });
 
   it("skips defaults when discovering with disableDefaultAgents", async () => {
-    const { dir: projectDir, cleanup } = tempDirWithFiles([
-      { name: "custom.md", content: makeAgentMd({ name: "custom", description: "Custom" }) },
-    ], "project-agents");
+    const { dir: projectDir, cleanup } = tempDirWithFiles(
+      [{ name: "custom.md", content: makeAgentMd({ name: "custom", description: "Custom" }) }],
+      "project-agents",
+    );
 
     try {
       setAgentScanDirs("", projectDir);

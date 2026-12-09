@@ -3,55 +3,42 @@
 [![npm version](https://img.shields.io/npm/v/%40router-for-me%2Fpi-subagents-lite)](https://www.npmjs.com/package/@router-for-me/pi-subagents-lite)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**Sub-agents for [pi](https://pi.dev) — schema-first, zero-fluff.**
+Sub-agents for [pi](https://pi.dev). Schema-first, minimal token overhead.
 
-Spawn specialized agents with isolated sessions, custom tools, and per-type models at minimal token cost.
+Spawn custom agents in isolated sessions with their own tools, extensions, and model. Four tools (`Agent`, `StopAgent`, `MessageAgent`, and `AgentStatus`) carry a single-dot description to minimize schema overhead. The tool names and parameter names, such as `run_in_background` and `worktree_path`, are part of the schema.
+
+Foreground and background agents with detailed model configuration, concurrency, custom agent types, steering and continuation, cross-repo worktree support, configurable system prompt modes, a live widget and conversation viewer with cost tracking, interactive transcript switching, and a watchdog for stuck agents.
 
 ## Differences from Upstream
 
-This package is a fork of [AlexParamonov/pi-subagents-lite](https://github.com/AlexParamonov/pi-subagents-lite) that diverged after upstream v1.4.8. Compared with the upstream `main` branch, this fork:
+This package is a fork of [AlexParamonov/pi-subagents-lite](https://github.com/AlexParamonov/pi-subagents-lite) that tracks upstream releases. Compared with upstream, this fork:
 
-- replaces the separate running-agents menu and result viewer with interactive transcript switching between the main agent and subagents;
+- adds interactive transcript switching between the main agent and subagents, with typed input routed to the selected subagent (steer while running, resume when settled);
 - adds a selected-agent footer with live token, context, cost, model, and thinking statistics;
-- lets messages steer running subagents or resume completed child sessions in place;
 - carries the latest parent custom session entries into isolated child sessions without copying conversation history;
 - enforces pi's active model scope for tool and menu launches while supporting explicit tool-level model selection;
-- improves model/thinking parsing, status rendering, spinner feedback, and automatic-completion guidance.
-
-The branches have also diverged through upstream's v1.4.9 and v1.4.10 maintenance line. See the [live branch comparison](https://github.com/AlexParamonov/pi-subagents-lite/compare/main...luispater:main) for the fork-side diff from the common ancestor.
-
-## Schema-First Design
-
-Every tool the LLM sees costs tokens — in the system prompt and in every turn. Most extensions layer on descriptions, prompt snippets, and usage guidelines that compound across the session. This extension takes a **schema-first** approach: the tool name and parameter names *are* the schema. No bloated descriptions, no prose.
-
-| Standard | Schema-first |
-|---|---|
-| `description: "Spawn a sub-agent"` | `description: ""` (required by the host, including codemode) |
-| `promptSnippet` with usage examples | _(none)_ |
-| `promptGuidelines` with rules | _(none)_ |
-| Parameters with `.description()` | Bare `Type.String()` |
-
-Names like `Agent`, `StopAgent`, `AgentStatus`, `run_in_background`, `worktree_path` are self-documenting. Results reinforce correct usage with clear success/error messages.
-
-**Result:** foreground and background agents, custom agent types, per-model concurrency, cost tracking, steering, model overrides, and agent status — all with minimal token overhead.
+- improves model/thinking parsing, status rendering, spinner feedback, and automatic-completion guidance;
+- removes upstream's separate running-agents menu; navigation lives in the selector below the editor.
 
 ## Features
 
-- **Three tools** — `Agent` (spawn), `StopAgent` (stop), `AgentStatus` (list)
+- **Four tools** — `Agent` (spawn), `StopAgent` (stop), `MessageAgent` (steer/continue), `AgentStatus` (list)
 - **Foreground & background** — block, or fire-and-forget with auto-delivered results
 - **Custom agent types** — `.md` files with YAML frontmatter (tools, model, thinking, turn/token limits)
 - **Manual spawn** — from `/agents`, no LLM round-trip; full control over model, thinking, turns, tokens, background
 - **Model resolution** — 6-level precedence chain; set once, forget
 - **Concurrency** — per-model and per-provider slot limits with automatic queuing
-- **Steering** — inject mid-execution guidance into running agents
+- **Steering and continuation** — inject mid-execution guidance, or resume a settled child session
 - **Cost & usage tracking** — input/output/cache tokens and dollar cost per agent (toggle in stats)
 - **Live widget** — persistent status bar with running/completed agents, full and compact modes
 - **Interactive agent switching** — switch the visible transcript between the main agent and subagents, then message the selected subagent directly
 - **Selected-agent footer** — live child token, context, model, and thinking status when a subagent is selected
-- **Worktrees** — run agents in a git worktree via `worktree_path`
-- **Output logs** — `tail -f` friendly, ISO-timestamped with configurable thinking buffer (OFF, 80, 200, 500, 1000 chars). Flush rounds to sentence boundaries.
+- **Worktrees** — run agents in a git worktree, or any git repo on disk, via `worktree_path`
+- **Output logs** — `tail -f` friendly, ISO-timestamped with configurable thinking buffer
 
 ## Install
+
+Requires Node.js >= 22.19.0 and pi >= 1.5.1.
 
 ```bash
 pi install npm:@router-for-me/pi-subagents-lite
@@ -59,93 +46,61 @@ pi install -l npm:@router-for-me/pi-subagents-lite   # project-local
 pi -e npm:@router-for-me/pi-subagents-lite           # try without installing
 ```
 
-## Quick Start
+## Usage
 
-The LLM calls `Agent` like any other tool. Foreground agents return inline with stats; background agents acknowledge immediately and auto-deliver on completion.
-
-Running agents appear in the live widget:
+The LLM calls `Agent` like any other tool. Foreground agents return inline with stats. Background agents return without waiting for completion and notify the parent when done.
 
 ```
-● Agents
-├─ ⠙ Agent  Write model precedence unit tests  6🛠 ·3⟳ ·↑6.8k↓1.3k 6%·12s
-│  │ tail -f /tmp/pi-agent-outputs/bb3382a9-1f7e-474.log
-│  └ The file already exists but is ~175 lines. The user wants a …
-├─ ⠙ Agent  Code review of agent-runner.ts  4🛠 ·2⟳ ·↑7.2k↓1.5k 4%·12s
-│  └ Now let me check the types and related files for context on …
-└─ ⠙ Explore  Explore codebase architecture  13🛠 ·4⟳ ·↑16.1k↓2.9k 15%·12s
-   └ ## Architecture Summary: pi-subagents-lite
+◈ Agents
+  ⠧ builder  Bump all gpu_inference_proxy deps to latest  6⟳ ·↑7k↓2k 2%·$0.00·54s
+  │ MiMo V2.5 • high
+  └ running command…
+  ⠧ scout  Explore keepalive events config  25⟳ ·↑79k↓5k 8%·$0.01·2m 39s
+  │ MiMo V2.5 • high
+  └ Now I have enough information to provide a comprehensive answer.
 ```
 
-Background agents deliver a result notification when done:
+The widget shows running and recently finished agents above the editor. With `widgetShowBashPrograms` on (default off; `/agents` → Settings → Widget → Display → Show bash programs), the activity line names the programs a subagent's running `bash` calls have started (`└ running: sleep ×10, cat (12s)…`: repeats counted, at most four names, then `+N`, and the oldest call's elapsed time from one second onward). On Linux, the widget samples `/proc` only while visible and a `bash` call is running: at most once per second per agent while the same calls run, with a fresh sample when the set of calls changes. If the setting is off or the Linux probe is unavailable, the widget keeps the generic command label without sampling.
 
-```
- Subagent Result
+`↓`/`↑` highlights an agent, `Enter` switches the transcript, and `Esc` closes navigation. The conversation viewer streams thinking blocks, tool calls, and compaction summaries. Mouse gestures (scrolling, clicking) need pi's fullscreen TUI: under `tuiMode: "regular"` the terminal reports no mouse events.
 
- ✓ Explore (model-name)·13🛠 ·5⟳ ·↑25.9k↓4.9k 15%·21s
-   Explore codebase architecture
-   tail -f /tmp/pi-agent-outputs/4f6b0f08-7a9a-419.log
-```
+The `/agents` menu covers active and settled agents (view, steer or continue, stop, clear), manual spawns without an LLM round-trip, model and concurrency settings, agent behavior, system prompts, widget settings, and diagnostics.
 
-Foreground results land inline:
+### Agent tools
 
-```
- ▸ Explore
- ✓ 31🛠 ·6⟳ ·↑48.1k↓9.2k 28%·39s
-   Explore project directory structure
-```
+- `Agent` spawns a sub-agent (see [Agent options](#agent-options) for parameters).
+- `StopAgent` stops a running or queued agent by ID. IDs come from the spawn result, the stop error, or `/agents`.
+- `MessageAgent` gives an existing agent more input by ID: a running one picks it up at its next turn boundary; a settled one continues with its own context if its session is live and a model concurrency slot is available. Subagents can also use it; omitting `agent_id` (or setting it to `null`) sends the message to their parent instead.
+- `AgentStatus` lists every running and queued agent, plus a configurable number of recently settled agents (default: twice the default concurrency). It tells the LLM not to poll for updates.
 
-Stop a running agent with the `StopAgent` tool:
+Subagents receive `MessageAgent` and `AgentStatus` when this extension is loaded in their sessions, subject to their tool settings. Their active `MessageAgent` tool description explains parent routing and message discipline. They can list and message other managed subagents, but cannot spawn or stop agents. Parent-directed messages are submitted as steering input to a busy parent or as a follow-up for an idle parent; the child acknowledgement does not guarantee delivery. In the UI, messages show a `Message from …` heading with the model, thinking level, runtime statistics, and saved task description. Completion notifications still go only to the parent. If `MessageAgent` is active, the child is automatically backgrounded so the parent can handle its messages while it works; this overrides `run_in_background: false`.
 
-```
-○ Agents
-└─ ■ Agent  Code review of agent-runner.ts  12🛠 ·10⟳ ·↑32.8k↓6.2k 8%·52s stopped
-    tail -f /tmp/pi-agent-outputs/23689696-3cd3-400.log
-```
+Foreground agents keep the `Agent` tool call open until they finish and are stopped by the parent's interrupt. Background agents return immediately and do not inherit that interrupt, but can still be steered or stopped through the UI or tools.
 
-## Tools
+### Steering and continuation
 
-### `Agent`
+Steer a running agent mid-task to redirect it: `Enter` in the conversation viewer, `Steer` in the `/agents` menu, or `MessageAgent` from the session agent. Settled agents (completed, turn-limited, aborted, stopped, or errored) can be continued from the conversation viewer, the `/agents` menu, or `MessageAgent`.
 
-Spawn a sub-agent.
+### Permission gates and other Subagent-aware extensions
 
-| Parameter | Required | Description |
-|---|---|---|
-| `prompt` | ✅ | The task for the sub-agent |
-| `description` | | Brief description for the caller (optional — derived from `prompt` if omitted) |
-| `agent` | | Type name — `general-purpose`, `Explore`, or any custom type. **Auto-populated** from `.md` files in your agent directories; drop a file, it appears in the enum. `hidden: true` hides a type from the list (still callable by name). |
-| `model` | | Model override as `id`, `provider/id`, or `id:thinking`; takes precedence over configured defaults |
-| `thinking` | | Thinking override: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
-| `run_in_background` | | Fire-and-forget; result delivered automatically when done |
-| `worktree_path` | | Absolute path to a git worktree. Agent runs in that worktree's context, discovers agents from its `.pi/agents/`, and shows a worktree label in the UI. Validated against the parent repo's git common dir. |
+Lite announces each Subagent session on pi's extension event bus when it is created, when its extensions bind, and when it is disposed. A gate installed alongside lite, for example `@gotgenes/pi-permission-system`, uses those announcements to escalate an `ask` decision made inside a Subagent to the parent session instead of failing closed inside the child. With no such extension installed nothing is observable, on a pi without the event bus the announcements are skipped, and if pi refuses one, which happens when the parent session is replaced, reloaded or disposed while the Subagent is still running, lite warns and names that Subagent. An announcement never fails a spawn or a teardown.
 
-> `max_turns` and `max_tokens` are **not visible to the LLM** — they are injected at call time from agent config and frontmatter. See [Custom Agent Types](#custom-agent-types).
+## Built-in agents
 
-### `StopAgent`
+These built-in agents provide a starting point, create custom agent files to define specialized setups.
 
-Stop a running agent by ID.
+- `general-purpose` does general task execution using the configured session tools.
+- `Explore` is intended for read-only codebase exploration. Its prompt prohibits file changes, but it includes `bash` and is not sandboxed, so read-only behavior is not enforced. It loads extensions by default unless `loadExtensionsImplicitly` is off or its frontmatter filters them.
 
-| Parameter | Required | Description |
-|---|---|---|
-| `agent_id` | ✅ | The agent ID returned by `Agent` at spawn |
+Built-ins can be overridden by custom agents or disabled from `/agents` > Settings > Agent behavior.
 
-IDs come from the `Agent` result or the `StopAgent` error, which lists running agents in `id (type)` format (for example, `a1b2c3 (Explore)`).
+## Custom agents
 
-### `AgentStatus`
-
-List all agents with type, short ID, and status. Output: `type·short_id·status, ...` (e.g. `general-purpose·a1b2c3·running, Explore·d4e5f6·completed`).
-
-The result nudges the LLM not to poll, sleep, or timeout-wait — results are delivered automatically when agents complete and the parent task advances. This prevents wasteful waiting loops while still letting the model discover agents when needed.
-
-## Custom Agent Types
-
-Drop a `.md` file into `.pi/agents/` (project) or `~/.pi/agent/agents/` (global). Frontmatter configures the agent; the body is its system prompt. The `name` field (or filename) becomes the agent type and **auto-populates the `agent` parameter's enum** — no registration. Files added mid-session are picked up on the next call that references them.
-
-Built-ins `general-purpose` and `Explore` are always available. **Project agents override user agents, which override built-ins.**
+Drop a `.md` file into `.pi/agents/` (project), `.agents/agents/` (shared), or `~/.pi/agent/agents/` (global). Frontmatter configures the agent, and the body is its system prompt. On name clash the config priority is: project > shared > global > built-in. Type names resolve by exact match first, then by a unique case-insensitive match; ambiguous case variants require the exact name.
 
 ```markdown
 ---
 name: security-review
-display_name: Security Review
 description: Review code for security issues
 tools: [read, bash, grep]
 extensions: false
@@ -159,142 +114,164 @@ You are a security review specialist. Analyze code for vulnerabilities,
 focusing on injection flaws, auth bypasses, and insecure defaults.
 ```
 
-A minimal agent — just `name` and `description` — gets everything: all tools, extensions, and skills, same as `general-purpose`. Set restrictions only when you want them.
+A minimal agent with just `name` and `description` gets the same default tools, extensions, and skills as `general-purpose`. Its name appears in the `Agent` tool's `agent` parameter description. Set restrictions only when you want them.
 
 ### Frontmatter reference
 
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `name` | string | filename | Agent type name (the `agent` enum value). Must be unique. |
-| `display_name` | string | `name` | Label in the widget, agent selector, and tool result. |
-| `description` | string | `""` | One-sentence description shown in the live widget and tool rendering. |
-| `tools` | `true` \| `string[]` \| `false` | `true` | **Tool whitelist** — which tool schemas the LLM sees. Accepts built-in names and extension tool references (see below). Mutually exclusive with `exclude_tools`. |
-| `exclude_tools` | `string[]` | none | **Tool blacklist** — all tools except these are visible. Supports `ext/*` syntax. Mutually exclusive with `tools` (when `tools` is `string[]`). |
-| `extensions` | `true` \| `string[]` \| `false` | `true` | **Extension loader** — which extensions load (hooks + commands fire). Does NOT control tool visibility. Mutually exclusive with `exclude_extensions`. |
-| `exclude_extensions` | `string[]` | none | **Extension blacklist** — all extensions except these load. Mutually exclusive with `extensions` (when `extensions` is `string[]`). |
-| `skills` | `true` \| `string[]` \| `false` | `true` | **Skill whitelist** — which skills are available (metadata in system prompt). |
-| `preload_skills` | `string[]` \| `false` | `false` | **Full skill injection** — dump complete SKILL.md content into the system prompt instead of metadata-only. |
-| `model` | string | inherit parent | Default model as `"provider/model-id"`. See [Model Resolution](#model-resolution). |
-| `thinking` | string | inherit parent | One of: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a provider-specific value. |
-| `max_turns` | number | unlimited | Soft turn limit. Agent gets a steer at the limit, then `max_turns + graceTurns` before hard abort. |
-| `max_tokens` | number | unlimited | Max output tokens per LLM response. Injected into provider request payloads. |
-| `hidden` | `true` \| `false` | `false` | `true` hides the type from the enum (LLM can't see or invoke it). Still callable by name. |
+| Field                   | Type                            | Default                                                     | Description                                                                                                                                                                                                                                               |
+| ----------------------- | ------------------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                  | string                          | —                                                           | Agent type name. Must be unique; a file without it is skipped.                                                                                                                                                                                            |
+| `display_name`          | string                          | `name`                                                      | Label in the UI.                                                                                                                                                                                                                                          |
+| `color`                 | string                          | none                                                        | Agent color for icon tinting. Named colors: `red`, `blue`, `green`, `yellow`, `purple`, `orange`, `pink`, `cyan`. Palette aliases: `amber`, `teal`, `indigo`, `gold`, `violet`, `rose`, `lime`, `gray`, `slate`, `navy`, etc. Also accepts `#RRGGBB` hex. |
+| `description`           | string                          | `""`                                                        | One-sentence description.                                                                                                                                                                                                                                 |
+| `tools`                 | list or comma-separated string  | pi's `defaultTools`; none if implicit tools are off         | Tool allowlist, an empty list gives the agent no tools. Mutually exclusive with `exclude_tools`.                                                                                                                                                          |
+| `exclude_tools`         | list or comma-separated string  | none                                                        | Tool blacklist. Mutually exclusive with `tools`.                                                                                                                                                                                                          |
+| `extensions`            | `true` \| `string[]` \| `false` | `true`                                                      | Which extensions load, including their tools, hooks, and commands. The `tools` field separately controls tool access.                                                                                                                                     |
+| `exclude_extensions`    | `string[]`                      | none                                                        | Extension blacklist.                                                                                                                                                                                                                                      |
+| `skills`                | `true` \| `string[]` \| `false` | `true`                                                      | Skill whitelist (metadata-only in system prompt). Names resolve where Pi resolves skills: configured packages, the `skills` setting, `.pi/skills`, ancestor `.agents/skills`, and the user directories.                                                   |
+| `preload_skills`        | `string[]` \| `false`           | `false`                                                     | Dump full SKILL.md content into the system prompt. Expensive. Other skills stay listed as metadata, and a preloaded skill is left out of that listing.                                                                                                     |
+| `model`                 | string                          | inherit parent                                              | `"provider/model-id"`. See [Model resolution](#model-resolution).                                                                                                                                                                                         |
+| `thinking`              | string                          | see [Thinking level resolution](#thinking-level-resolution) | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `parent` to follow the parent session.                                                                                                                                                      |
+| `max_turns`             | number                          | unlimited                                                   | Soft turn limit, then grace turns before hard abort.                                                                                                                                                                                                      |
+| `max_tokens`            | number                          | unlimited                                                   | Max output tokens per LLM response.                                                                                                                                                                                                                       |
+| `hidden`                | boolean                         | `false`                                                     | Hide from the `Agent` tool's agent-type list. Still callable by name.                                                                                                                                                                                     |
+| `output_transcript`     | boolean                         | inherit global                                              | Write streaming transcript to `/tmp/pi-agent-outputs/<agentId>.log` (frontmatter overrides).                                                                                                                                                              |
+| `include_context_files` | boolean                         | inherit global                                              | Include AGENTS.md files as `<project_context>` in the system prompt. `true` = load, `false` = none, unset = global "Include AGENTS.md" setting.                                                                                                           |
+| `include_system_prompt` | boolean                         | inherit global                                              | Include the parent's system prompt for this agent. `true` = inherit parent, `false` = replace mode, unset = global mode. When the global mode is `custom`, the custom prompt wins over `true`.                                                            |
 
-### Tool control (`tools` / `exclude_tools`)
+When frontmatter omits `tools` and the agent type carries no explicit registered-tools set, `loadToolsImplicitly` (config, default ON) decides: ON delegates tool setup to pi, so your `defaultTools` setting applies exactly as in a normal session, and tools left inactive stay registered for dispatcher tools to call by name. OFF starts such agents with no tools. Explicit frontmatter always wins.
 
-Use a whitelist (`tools`) when an agent needs few tools, or a blacklist (`exclude_tools`) when it needs most. You can use **either**, not both; if both are set, the whitelist wins.
+`tools` and `exclude_tools` accept built-in names (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`) and extension tool names (`codemode`, `web_search`). Use `tavily/*` or `tavily/all` in either list to include or exclude all tools from that extension. Excluding tools doesn't prevent the extension from loading; use `exclude_extensions: [tavily]` to prevent loading.
 
-Built-in tool names: `read`, `bash`, `edit`, `write`, `grep`.
+`loadSkillsImplicitly`, `loadExtensionsImplicitly`, and `loadToolsImplicitly` (config, default ON) decide what an agent gets when frontmatter omits `skills`, `extensions`, or the tool fields. With implicit tools ON, pi's `defaultTools` setting applies; OFF starts agents with no tools. These toggles are independent: turn implicit extensions OFF separately to stop loading extensions, then opt in explicitly where needed.
 
-| Value | Meaning |
-|---|---|
-| `true` / omitted | All tools visible |
-| `false` | No tools visible |
-| `[read, bash]` | Only listed built-in tools |
-| `[web_search]` | Extension tool by name |
-| `[tavily/*]` | All tools from an extension |
-| `[tavily/web_search]` | Specific tool from an extension |
+Built-in extensions: child sessions load pi's built-in codemode, tool-search, and mcp extensions (llama.cpp excluded), addressed by bare name (`codemode`) from `defaultTools`, settings `extensions`, and frontmatter, exactly as in a normal session. A user extension registering the same tool, command, or flag replaces the built-in.
 
-```yaml
-# Read-only via whitelist
-tools: [read, bash, grep]
-extensions: false
+Codemode in Subagents needs two things: the codemode extension loaded, and the codemode tool activated. With default settings one line does both, in `.pi/settings.json`:
 
-# Same result via blacklist (easier to maintain as the toolset grows)
-exclude_tools: [edit, write]
+```json
+{ "defaultTools": ["+codemode"] }
 ```
 
-> `exclude_tools: [tavily/*]` hides tavily's tools but the extension still loads (hooks fire). Use `exclude_extensions: [tavily]` to prevent loading entirely.
+Every agent whose frontmatter omits `tools` then starts with codemode active, exactly like your main session. Agents with an explicit `tools` list ignore `defaultTools`: add `codemode` to that list to activate it. If `loadExtensionsImplicitly` is off, agents also need `extensions: codemode` in frontmatter to load the extension.
 
-### Extensions & skills
+## Agent options
 
-**What they are:**
-- **Tools** are callable functions — `read`, `bash`, `edit`, `write`, `grep` (built-in), or `web_search` / `tavily/*` (from extensions). The `tools` whitelist controls which tool schemas the LLM sees.
-- **Skills** are reusable instruction files (`SKILL.md`) that teach an agent how to do a task — e.g. `debug`, `tdd`. By default the agent sees only skill metadata (name, description, path) in its system prompt and reads the full content on-demand via `read`.
-- **Extensions** are pi plugins (e.g. `tavily`, `pi-tokf`) that register tools and hooks. Loading one makes its hooks fire and its tools *available* — but those tools still need to pass the `tools` whitelist to be visible.
+`Agent` accepts:
 
-`extensions` controls which extensions **load** (hooks + tool registration), not tool visibility. `skills` and `preload_skills` control skill availability. Same whitelist/blacklist rules and `ext/*` syntax as `tools`.
+- `prompt` (required) is the task text.
+- `description` is a short label for the widget, it defaults to the prompt's first line.
+- `agent` is the agent type; defaults to `general-purpose`.
+- `run_in_background` requests that the agent return without waiting for completion and notify the parent when done. If the child has `MessageAgent` active, it is backgrounded regardless of this parameter, including an explicit `false`.
+- `worktree_path` is a directory inside any git repository on disk. Relative paths resolve against the parent's working directory. See [Worktree paths and trust](#worktree-paths-and-trust).
+- `model` is an optional model override: a bare id (`grok-4.5`), `provider/id` (`cpa-responses/grok-4.5`), or either with a thinking shorthand (`grok-4.5:low`). A bare id must match an available model exactly; an unknown id is an error rather than a silent fallback. It wins over the configured chain.
+- `thinking` is an optional thinking level override. It is also accepted as the `model` shorthand suffix.
 
-| `extensions` value | Meaning |
-|---|---|
-| `true` / omitted | Load all extensions |
-| `false` | Load none |
-| `[tavily, pi-tokf]` | Load only listed extensions |
+Completion notifications from subagents and Workflows start a new turn if the parent is idle, or give a busy parent a turn to read the result. Esc saves notifications already pending without restarting the interrupted turn.
 
-| Skill field | Value | Effect |
-|---|---|---|
-| `skills` | `true` / `[debug, tdd]` / `false` | All / listed / no skills (metadata-only in system prompt) |
-| `preload_skills` | `[debug]` / `false` | Dump full SKILL.md content / none (default) |
+`max_turns` and `max_tokens` are injected from config and frontmatter, never passed by the LLM. `model` and `thinking` may be passed explicitly; when omitted they come from config and frontmatter. Set them once and forget.
 
-**Implicit loading.** `loadSkillsImplicitly` and `loadExtensionsImplicitly` are config globals that decide what an agent gets when its frontmatter **omits** `skills` / `extensions`. They default ON, so an agent that says nothing about either gets everything. Turn them OFF (in config, or `/agents` → System prompt) to default every new agent to nothing — isolated sessions and minimal token cost, with agents opting in explicitly via `skills: [debug]` / `extensions: [tavily]`. A concrete frontmatter value always overrides the global.
+Subagents cannot spawn further subagents.
 
-**Token cost ranking** (highest → lowest): `preload_skills` ≫ `tools`/`exclude_tools` (each tool schema every turn) > `extensions` (hooks fire every turn) > `skills` (metadata-only, agent reads full content on-demand) > `skills: false` (zero). Prefer metadata skills over preloading; whitelist tools aggressively for narrow agents.
+### Worktree paths and trust
 
-## Model Resolution
+`worktree_path` accepts a path inside any git repository on disk: a linked worktree of the parent's repo, its main checkout, or a different repo entirely. Relative paths resolve against the parent's working directory. The subagent runs with that directory as its working directory.
 
-The extension picks the right model automatically. Precedence (highest first):
+Cross-repo targets are gated by pi's existing trust framework. The target's saved trust decision (nearest ancestor wins) applies, and an undecided target falls back to the global `defaultProjectTrust` setting. Anything other than "always" means untrusted. An untrusted target still spawns, but its project resources (`.pi/` settings, extensions, skills, prompts, themes, system prompt files, `.agents/skills`) are ignored, its `.pi/agents` types are not discovered, the extension's project config (`.pi/subagents-lite.json`) is not loaded, and pi surfaces a warning. Same-repo paths are never gated. The `/agents` spawn wizard still lists same-repo worktrees only.
 
-1. **Session per-type override** — `/agents` → Model settings, lasts the session
-2. **Session global default** — temporary
-3. **Config per-type override** — `~/.pi/agent/subagents-lite.json`
-4. **Config global default**
-5. **Agent frontmatter** — `model` in `.md`
-6. **Parent model** — inherit from the calling agent
+## Model resolution
 
-The LLM can also pass an optional `model` tool param (`id`, `provider/id`, or `id:thinking`). Explicit tool `model` wins over the chain above.
+Precedence, highest first:
+
+1. Session per-type override (`/agents` > Model settings)
+2. Session global default
+3. Config per-type override (`~/.pi/agent/subagents-lite.json`)
+4. Config global default
+5. Agent frontmatter `model`
+6. Parent model
+
+The LLM can also pass an optional `model` tool param (`id`, `provider/id`, or `id:thinking`). An explicit tool `model` wins over the chain above.
 
 ### Model scope
 
-When pi has an active **Model scope** (`--models` CLI flag or `enabledModels` in settings / `/scoped-models` + Ctrl+S), subagents may only use models in that list. Out-of-scope models are rejected with an error listing allowed models. `/agents` menus only offer in-scope models. No active scope means all available models remain allowed.
+When pi has an active **Model scope** (`--models` CLI flag or `enabledModels` in settings / `/scoped-models` + Ctrl+S), subagents may only use models in that list. Out-of-scope models are rejected with an error listing the allowed models, and `/agents` menus only offer in-scope models. No active scope means all available models remain allowed.
 
-Set model once in config or frontmatter (or pass it explicitly) — the scope guard still applies.
+## Thinking level resolution
 
-## System Prompt Mode
+Precedence, highest first:
 
-Control how the subagent system prompt is built via `systemPromptMode` (default: `replace`):
+1. Spawn choice (`/agents` spawn wizard)
+2. Agent frontmatter `thinking`
+3. pi's per-model level for the resolved model (`modelThinkingLevels`)
+4. `Subagent default thinking` (`defaultThinking`, project over global)
+5. pi's own default (`defaultThinkingLevel`, else `medium`)
 
-- **`replace`** — minimal generic prompt plus the agent's own `<agent_instructions>`. Lowest token cost, most isolated.
-- **`inherit`** — parent's system prompt (scaffolding stripped to avoid duplication) plus `<agent_instructions>`. Best when agents need parent context and guidelines.
-- **`custom`** — content of `~/.pi/agent/subagents-lite-prompt.md` plus `<agent_instructions>`. Full control.
+Then clamped to the resolved model's supported levels; non-reasoning models support only `off`.
 
-When `includeContextFiles` is `true` (default), AGENTS.md files from the project root and `~/.pi/agent/` load as `<project_context>` before agent-specific instructions — shared static context improves KV cache prefix hit rates. Toggle off to cut token cost.
+Agent frontmatter `thinking`, or `Subagent default thinking` can be set to `parent` to follow the parent session's current level. Resolution happens before the Subagent starts, so a run always reports a real level, and a `parent` with no parent to read counts as unset.
 
-## Commands
+Model settings and the spawn wizard print the deciding source in brackets: `high (frontmatter)`, `medium (pi default)`, `minimal (parent)`. `pi default` means nothing is configured here, so pi's own setting decides; in the spawn wizard that choice sends no level at all.
 
-### `/agents`
+## Concurrency
 
-Management menu with three sections:
+`concurrency` caps parallel agents. A per-model limit overrides a per-provider limit, which overrides the `default` per-model limit. Excess spawns queue until a slot frees.
 
-- **Spawn agent** — manually spawn without the LLM. Pick a type (with search), enter a prompt, tune options (model, thinking, max turns, max tokens, grace turns, background), then spawn. Options pre-fill from agent config.
-- **Settings**
-  - **Model settings** — global default, per-type overrides, session overrides, clear all
-  - **Spawn options** — force background, grace turns, default max turns, default thinking, disable default agents
-  - **System prompt** — mode, custom prompt file, include AGENTS.md, load skills/extensions implicitly
-  - **Concurrency** — default limit, per-provider and per-model slots (with search), reset to defaults
-  - **Widget settings** — force compact, max lines, description length, thinking buffer size, ctrl+o shortcut, usage stats (toggle tools, turns, input/output tokens, context %, cost, time)
-- **Debug** — agent types, generated briefing, and runtime diagnostics
+## Settings
+
+Global settings live in `~/.pi/agent/subagents-lite.json`, managed via `/agents` or edited directly.
+
+`/agents` settings cover model overrides, concurrency, agent behavior (turn limits, background delivery, watchdogs, transcripts, and tool-schema options), system prompt mode, and widget layout and display.
+
+```
+Settings
+
+→ Model overrides                Set global default and per-type model overrides
+  Concurrency limits              Set default, per-provider, and per-model limits
+  Agent behavior                  Configure limits, delivery, watchdog, and tools
+  System prompt                   Configure prompt mode, context, skills, and extensions
+  Widget                          Configure layout, display, and stats
+```
+
+Use `/agents` > Settings > Widget to configure layout, model/thinking labels, and displayed stats.
+
+### Conversation viewer display
+
+Every call row reads the way pi writes that tool: `bash` shows `$ <command>` and `powershell` `PS> <command>`, with a `timeout` argument kept as pi's ` (timeout 30s)` suffix, etc.
+
+`compactToolCalls` (default on) presents tool calls compactly. A run of two or more consecutive eligible calls — in the order the viewer already shows them, across turns — becomes one row such as `5 tools (read, grep, find)`.
+
+`ungroupedTools` (default `write`, `edit`, `replace`, `bash`, `codemode`, `Agent`, `StopAgent`, `MessageAgent`) names the tools that keep their normal call block.
+
+A `codemode` call stays separate even if you remove it from `ungroupedTools`. It shows a live trace of its nested calls in the usual tool row format, such as `read package.json:1-12`. In compact mode, adjacent eligible nested calls group into a single row that counts running, failed, and cancelled calls; ungrouped calls show their own status icons. Expand `codemode` to see the script, individual calls, and any reported failure reasons.
+
+### Project-level config
+
+A project can commit its own defaults as `.pi/subagents-lite.json` (same file name as the global one). This is an override layer, not a full config. It may contain model and concurrency settings (`agent.default`, per-type model overrides, `concurrency`), and each key it sets overrides the global file's value. Every other setting (widget, watchdog, spawn defaults) always comes from the global file. A key the project layer cannot make effective is ignored and named by one load-time warning (`Ignoring unknown keys in project config …`) that lists the keys and never prints their values. The warning a config file earns is printed once per Pi start, by the session-start read. The effective value of each key resolves as: session override > project file > global file > built-in default.
+
+### System prompt mode
+
+`systemPromptMode` (default `replace`):
+
+- `replace` uses a minimal generic prompt plus the agent's instructions. Lowest cost and most isolated.
+- `inherit` uses the parent's system prompt plus the agent's instructions.
+- `custom` uses `~/.pi/agent/subagents-lite-prompt.md` plus the agent's instructions.
+
+When `includeContextFiles` is `true` (default), AGENTS.md files load as shared context before agent instructions, which improves KV cache prefix hits.
+
+### Watchdog
+
+The watchdog stops agents that hang. Two independent checks, both default 45 minutes, `0` disables:
+
+- `toolTimeoutMinutes`: a single tool call running longer than this stops the agent.
+- `idleTimeoutMinutes`: no activity (tool events or streamed response text) for this long stops the agent.
+
+The watchdog notifies the main session on a kill so it can act accordingly.
+
+### Output transcripts
+
+Output transcripts are disabled by default. Enable them globally via the `outputTranscript` config option or per-agent via the `output_transcript` frontmatter field. When enabled, the transcript streams to `/tmp/pi-agent-outputs/<agentId>.log` (append-only, `tail -f` friendly) and the widget shows a `tail -f` command for the file. The files persist across session reloads (`/reload`, extension reload), even though reload stops running agents.
 
 ## Interface
-
-### Live widget
-
-Persistent bar above the editor showing running and completed agents, updating live. Running agents show a spinner, current tool activity, turn count, token usage (with optional context-fill %), and elapsed time. Completed agents show a check mark with final stats. Click the `tail -f` path to follow output logs.
-
-**Full mode** (tree, header + `tail -f` path + activity):
-```
-├─ ⠙ Explore  description  3🛠 ·5≤30⟳ ·↑10.2k↓1.8k 45%·1h 2m 3s
-│  │ tail -f /tmp/pi-agent-outputs/...
-│  └ thinking…
-```
-
-**Compact mode** (single line, description truncated, activity inline):
-```
-├─ ⠙ Explore  description trunc…  3🛠 ·5≤30⟳ ·↑10.2k↓1.8k 45%·1h 2m 3s  thinking…
-```
-
-Turn format uses `≤` and `⟳` (`5≤30⟳` = 5 of 30 turns). Turn count is colored by usage: normal < 80%, warning 80–99%, error at 100%. The max is hidden when well below the limit. Token glyphs (`↑` input, `↓` output) are self-explanatory — no "tokens" label.
-
-Compact mode is active when **Force compact** is ON, or **ctrl+o shortcut** is ON and the user has collapsed tool expansion. Force compact always wins.
 
 ### Agent switching
 
@@ -303,101 +280,13 @@ After the first subagent is dispatched, a selector appears below the editor with
 - With an empty editor, press `↓` to focus the selector.
 - Press `↑` / `↓` to move the highlighted candidate, then press `Enter` to switch.
 - Press `Esc` or `↑` above the main-agent row to return focus to the editor without changing the active agent.
-- When a subagent is selected, Pi's main chat, pending-message, and working-status regions are replaced with that subagent's live conversation while the editor and agent widgets remain in place.
+- When a subagent is selected, pi's main chat, pending-message, and working-status regions are replaced with that subagent's live conversation while the editor and agent widgets remain in place.
 - The footer switches its usage/context line to the selected subagent's live tokens, cache usage, cost, context window, model, and thinking level; switching back to Main restores the original footer.
 - Switching clears stale terminal scrollback so mouse scrolling shows only the active agent's transcript.
-- Messages submitted from the editor are routed to the selected subagent. Running agents receive steering messages; completed agents resume their existing child session.
+- Messages submitted from the editor are routed to the selected subagent. Running agents receive steering messages; settled agents resume their existing child session.
 - Select **Main agent** to restore the parent transcript and normal input routing.
 
 All `/agents` menus and actions remain available while a subagent view is selected.
-
-With **Cost display** ON, stats show dollar cost (`✓ Builder·2🛠 ·5⟳ ·↑10.2k↓1.8k $0.008·10s`) and the status bar totals it (`agents: $0.008`). Toggle as a session override from Model settings.
-
-## Configuration
-
-`~/.pi/agent/subagents-lite.json` — managed via `/agents`, or edit directly. Per-type model overrides (e.g. `"Explore"`) are dynamic keys alongside the special fields.
-
-```json
-{
-  "agent": {
-    "default": "zai/glm-5.2",
-    "forceBackground": true,
-    "graceTurns": 6,
-    "showCost": true,
-    "showTools": false,
-    "showTurns": true,
-    "showInput": true,
-    "showOutput": true,
-    "showContext": true,
-    "showTime": true,
-    "widgetMaxLines": 12,
-    "widgetMaxLinesCompact": 6,
-    "widgetDescLengthFull": 50,
-    "widgetCompact": true,
-    "widgetShortcut": false,
-    "systemPromptMode": "inherit",
-    "includeContextFiles": true,
-    "loadSkillsImplicitly": false,
-    "loadExtensionsImplicitly": false,
-    "disableDefaultAgents": false,
-    "Explore": "xiaomi/mimo-v2.5",
-    "builder": "xiaomi/mimo-v2-pro",
-    "architecture-reviewer": "zai/glm-5.2",
-    "planner": "zai/glm-5.2"
-  },
-  "concurrency": {
-    "default": 4,
-    "providers": {
-      "llamacpp": 1,
-      "ai.lan": 2
-    },
-    "models": {}
-  }
-}
-```
-
-### Widget settings
-
-| Field | Default | Description |
-|---|---|---|
-| `widgetMaxLines` | `12` | Max body lines in full mode (excluding heading). |
-| `widgetMaxLinesCompact` | half of `widgetMaxLines` | Max body lines in compact mode. |
-| `widgetDescLengthFull` | `50` | Max description length in full mode. |
-| `widgetDescLengthCompact` | `30` | Max description length in compact mode. |
-| `widgetCompact` | `false` | Force compact mode regardless of ctrl+o state. |
-| `widgetShortcut` | `false` | When ON, ctrl+o (tool expansion toggle) syncs with widget compact mode. When OFF, compact is manual via `widgetCompact`. |
-| `outputThinkingBufferSize` | `200` | Thinking buffer ring size in chars. `0` = OFF. Flushes to output log at sentence boundaries. |
-
-### Stats visibility
-
-| Field | Default | Description |
-|---|---|---|
-| `showTools` | `true` | Tool count (🛠). |
-| `showTurns` | `true` | Turn count (⟳). |
-| `showInput` | `true` | Input tokens (↑). |
-| `showOutput` | `true` | Output tokens (↓). |
-| `showContext` | `true` | Context-fill percent (%). |
-| `showCost` | `false` | Dollar cost ($). |
-| `showTime` | `true` | Elapsed time. |
-
-> **Reload safety:** if a session reload (`/reload`, extension reload) kills running agents, the UI reports the count lost. Output logs and completed results are preserved on disk.
-
-## Output Logs
-
-`/tmp/pi-agent-outputs/<agentId>.log` — append-only, human-readable, `tail -f` friendly. Every line is ISO-8601 timestamped:
-
-```
-2026-05-27T12:00:00.000Z [USER] Find all authentication files
-2026-05-27T12:00:02.000Z [TOOL] read("src/auth/index.ts")
-2026-05-27T12:00:02.000Z [TOOL_RESULT] read: 234 chars
-2026-05-27T12:00:15.000Z [ASSISTANT] I found the authentication module...
-2026-05-27T12:00:45.000Z [DONE] 5 turns, 12 tool uses, 12.3k tokens, $0.024
-```
-
-## Requirements
-
-- Node.js >= 22.19.0
-- pi >= 0.80.1
 
 ## License
 

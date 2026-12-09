@@ -2,7 +2,7 @@
  * model-scope.test.ts — Active Model scope helpers for subagent model constraints.
  */
 
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi } from "vite-plus/test";
 import {
   modelKey,
   parseCliModelPatterns,
@@ -24,9 +24,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 
 describe("modelKey", () => {
   it("formats provider/id", () => {
-    expect(modelKey({ provider: "cpa-responses", id: "grok-4.5" })).toBe(
-      "cpa-responses/grok-4.5",
-    );
+    expect(modelKey({ provider: "cpa-responses", id: "grok-4.5" })).toBe("cpa-responses/grok-4.5");
   });
 });
 
@@ -36,9 +34,7 @@ describe("parseCliModelPatterns", () => {
   });
 
   it("parses comma-separated patterns after --models", () => {
-    expect(
-      parseCliModelPatterns(["node", "pi", "--models", "a/b, c/d ,e/f"]),
-    ).toEqual(["a/b", "c/d", "e/f"]);
+    expect(parseCliModelPatterns(["node", "pi", "--models", "a/b, c/d ,e/f"])).toEqual(["a/b", "c/d", "e/f"]);
   });
 
   it("returns undefined for empty --models value", () => {
@@ -52,18 +48,12 @@ describe("parseCliModelPatterns", () => {
 
 describe("stripThinkingSuffix", () => {
   it("strips known thinking levels", () => {
-    expect(stripThinkingSuffix("cpa-responses/grok-4.5:high")).toBe(
-      "cpa-responses/grok-4.5",
-    );
-    expect(stripThinkingSuffix("cpa-responses/grok-4.5:max")).toBe(
-      "cpa-responses/grok-4.5",
-    );
+    expect(stripThinkingSuffix("cpa-responses/grok-4.5:high")).toBe("cpa-responses/grok-4.5");
+    expect(stripThinkingSuffix("cpa-responses/grok-4.5:max")).toBe("cpa-responses/grok-4.5");
   });
 
   it("keeps colons that are not thinking suffixes", () => {
-    expect(stripThinkingSuffix("openrouter/model:exacto")).toBe(
-      "openrouter/model:exacto",
-    );
+    expect(stripThinkingSuffix("openrouter/model:exacto")).toBe("openrouter/model:exacto");
   });
 });
 
@@ -108,10 +98,7 @@ describe("isModelInScope", () => {
 
 describe("outOfScopeModelError", () => {
   it("includes the rejected model and allowed list", () => {
-    const msg = outOfScopeModelError(
-      "other/model",
-      new Set(["a/one", "b/two"]),
-    );
+    const msg = outOfScopeModelError("other/model", new Set(["a/one", "b/two"]));
     expect(msg).toContain("other/model");
     expect(msg).toContain("a/one");
     expect(msg).toContain("b/two");
@@ -119,9 +106,7 @@ describe("outOfScopeModelError", () => {
   });
 
   it("truncates long allowed lists", () => {
-    const keys = new Set(
-      Array.from({ length: 12 }, (_, i) => `p/m${i}`),
-    );
+    const keys = new Set(Array.from({ length: 12 }, (_, i) => `p/m${i}`));
     const msg = outOfScopeModelError("x/y", keys);
     expect(msg).toContain("12 total");
     expect(msg).toContain("...");
@@ -145,15 +130,7 @@ describe("resolveScopedModelKeysFromPatterns", () => {
   });
 
   it("returns a set of provider/id keys for matched models", () => {
-    const keys = resolveScopedModelKeysFromPatterns(
-      ["cpa-responses/grok-4.5", "cpa-gemini/*"],
-      available,
-    );
-    expect(keys).toEqual(
-      new Set([
-        "cpa-responses/grok-4.5",
-        "cpa-gemini/gemini-3.5-flash",
-      ]),
-    );
+    const keys = resolveScopedModelKeysFromPatterns(["cpa-responses/grok-4.5", "cpa-gemini/*"], available);
+    expect(keys).toEqual(new Set(["cpa-responses/grok-4.5", "cpa-gemini/gemini-3.5-flash"]));
   });
 });

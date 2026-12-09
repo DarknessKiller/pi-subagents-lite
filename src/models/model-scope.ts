@@ -14,13 +14,9 @@
  * are not visible to extensions (AgentSession.scopedModels is not on ExtensionContext).
  */
 
-import {
-  getAgentDir,
-  SettingsManager,
-  type ModelRegistry,
-} from "@earendil-works/pi-coding-agent";
+import type { ModelRegistry, ScopedModel } from "@earendil-works/pi-coding-agent";
 import type { Model } from "@earendil-works/pi-ai";
-import { VALID_THINKING_LEVELS } from "../utils.js";
+import { VALID_THINKING_LEVELS } from "../utils.ts";
 
 /** Canonical model key used in scope sets and menu options. */
 export function modelKey(model: { provider: string; id: string }): string {
@@ -39,19 +35,6 @@ export function parseCliModelPatterns(argv: string[] = process.argv): string[] |
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
   return parts.length > 0 ? parts : undefined;
-}
-
-/**
- * Load model-scope patterns using pi's startup precedence:
- * CLI `--models` wins over settings `enabledModels`.
- */
-export function loadModelScopePatterns(
-  cwd: string,
-  argv: string[] = process.argv,
-): string[] | undefined {
-  const fromCli = parseCliModelPatterns(argv);
-  if (fromCli) return fromCli;
-  return SettingsManager.create(cwd, getAgentDir()).getEnabledModels();
 }
 
 /**
@@ -82,10 +65,7 @@ function globToRegExp(glob: string): RegExp {
  * True when a scope pattern matches a model (full `provider/id` or bare id).
  * Supports exact match and `*` / `?` globs (pi `--models` / enabledModels style).
  */
-export function patternMatchesModel(
-  pattern: string,
-  model: { provider: string; id: string },
-): boolean {
+export function patternMatchesModel(pattern: string, model: { provider: string; id: string }): boolean {
   const normalized = stripThinkingSuffix(pattern.trim());
   if (!normalized) return false;
 
@@ -123,15 +103,12 @@ export function resolveScopedModelKeysFromPatterns(
 
 /**
  * Resolve the active Model scope for the current session context.
+ * `ctx.scopedModels` is pi's resolved `--models` / `enabledModels` snapshot.
  * Returns null when unrestricted.
  */
-export function getActiveScopedModelKeys(
-  modelRegistry: ModelRegistry,
-  cwd: string,
-  argv: string[] = process.argv,
-): Set<string> | null {
-  const patterns = loadModelScopePatterns(cwd, argv);
-  return resolveScopedModelKeysFromPatterns(patterns, modelRegistry.getAvailable());
+export function getActiveScopedModelKeys(ctx: { scopedModels?: readonly ScopedModel[] }): Set<string> | null {
+  if (!ctx.scopedModels || ctx.scopedModels.length === 0) return null;
+  return new Set(ctx.scopedModels.map(({ model }) => modelKey(model)));
 }
 
 /** True when model is allowed (always true when scopedKeys is null). */
@@ -144,15 +121,10 @@ export function isModelInScope(
 }
 
 /** Build a clear LLM/user-facing error for an out-of-scope model. */
-export function outOfScopeModelError(
-  modelRef: string,
-  scopedKeys: ReadonlySet<string>,
-): string {
+export function outOfScopeModelError(modelRef: string, scopedKeys: ReadonlySet<string>): string {
   const allowed = [...scopedKeys].sort();
   const preview =
-    allowed.length <= 8
-      ? allowed.join(", ")
-      : `${allowed.slice(0, 8).join(", ")}, ... (${allowed.length} total)`;
+    allowed.length <= 8 ? allowed.join(", ") : `${allowed.slice(0, 8).join(", ")}, ... (${allowed.length} total)`;
   return (
     `Model "${modelRef}" is not in the active model scope. ` +
     `Allowed: ${preview}. ` +
@@ -166,11 +138,11 @@ export function outOfScopeModelError(
  */
 export function listModelOptionsForMenus(
   modelRegistry: ModelRegistry,
-  cwd: string,
+  ctx: { scopedModels: readonly ScopedModel[] },
 ): string[] {
   const available = modelRegistry.getAvailable();
   const all = available.map((m: Model<any>) => modelKey(m));
-  const scopedKeys = getActiveScopedModelKeys(modelRegistry, cwd);
+  const scopedKeys = getActiveScopedModelKeys(ctx);
   if (!scopedKeys) return all;
   return all.filter((key) => scopedKeys.has(key));
 }
@@ -179,16 +151,10 @@ export function listModelOptionsForMenus(
  * Resolve scoped Model objects for createAgentSession (inherits parent scope).
  * Returns undefined when unrestricted so createAgentSession keeps an empty scope.
  */
-export function getActiveScopedModels(
-  modelRegistry: ModelRegistry,
-  cwd: string,
-  argv: string[] = process.argv,
-): Array<{ model: Model<any> }> | undefined {
-  const scopedKeys = getActiveScopedModelKeys(modelRegistry, cwd, argv);
-  if (!scopedKeys) return undefined;
-
-  return modelRegistry
-    .getAvailable()
-    .filter((m: Model<any>) => scopedKeys.has(modelKey(m)))
-    .map((m: Model<any>) => ({ model: m }));
+export function getActiveScopedModels(ctx: {
+  scopedModels?: readonly ScopedModel[];
+  modelRegistry: ModelRegistry;
+}): Array<{ model: Model<any> }> | undefined {
+  if (!ctx.scopedModels || ctx.scopedModels.length === 0) return undefined;
+  return ctx.scopedModels.map(({ model }) => ({ model }));
 }

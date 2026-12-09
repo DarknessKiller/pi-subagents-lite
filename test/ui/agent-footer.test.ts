@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { renderAgentFooterStats } from "../../src/ui/agent-footer.js";
 
 function makeTheme(): any {
@@ -93,8 +93,7 @@ describe("renderAgentFooterStats", () => {
     expect(line).toContain("27.2%/372k (auto)");
     expect(line).toContain("gpt-5.6-sol • xhigh");
     expect(line).not.toContain("stale-model");
-    expect(record.execution.session.modelRuntime.isUsingOAuth)
-      .toHaveBeenCalledWith("openai-codex");
+    expect(record.execution.session.modelRuntime.isUsingOAuth).toHaveBeenCalledWith("openai-codex");
   });
 
   it("supports the Pi 0.80.1 model registry OAuth API", () => {
@@ -104,8 +103,7 @@ describe("renderAgentFooterStats", () => {
     const line = renderAgentFooterStats(record, makeTheme(), 160);
 
     expect(line).toContain("$0.000 (sub)");
-    expect(record.execution.session.modelRegistry.isUsingOAuth)
-      .toHaveBeenCalledWith(record.execution.session.model);
+    expect(record.execution.session.modelRegistry.isUsingOAuth).toHaveBeenCalledWith(record.execution.session.model);
   });
 
   it("omits thinking for a current model that does not support reasoning", () => {

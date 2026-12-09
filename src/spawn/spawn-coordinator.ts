@@ -1,38 +1,37 @@
-import { getNavigator, getPiInstance, getSessionCtx, getWidget } from "../shell.js";
-import { SHORT_ID_LENGTH } from "../types.js";
+import { getNavigator, getPiInstance, getSessionCtx, getWidget } from "../shell.ts";
+import { SHORT_ID_LENGTH } from "../types.ts";
 
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AgentRecord, SpawnConfig, ToolActivity } from "../types.js";
-import type { AgentManager, SpawnOptions } from "../agents/agent-manager.js";
-import { buildAgentDetails, formatResultContent } from "../agents/tool-execution.js";
+import type { AgentRecord, AgentStatus, LiveView, SpawnConfig, ToolActivity } from "../types.ts";
+import type { AgentManager, SpawnOptions } from "../agents/agent-manager.ts";
+import { buildAgentDetails, formatResultContent } from "../record-result.ts";
 
 /**
  * spawn-coordinator.ts — Spawn-and-track coordination for subagents.
  *
  * Single entry point for both LLM tool and menu spawn paths.
- * Owns: LiveView store, Nudge system (schedule/batch/emit), background agent tracking.
+ * Owns: Nudge system (build/batch/emit), background agent tracking. Live-view
+ * state rides on the record (attached here at spawn) so continuations re-feed it.
+ * The batch owns the message it delivers: it is built while the record is alive.
  * Delegates concurrency and record lifecycle to AgentManager (peers, not ownership).
  *
  * Decision refs: D3 (forward events to live-view), D4 (stats on record only),
  * D6 (Nudge owned here), D2 (peers with AgentManager).
  */
 
-// ============================================================================
-// Types
-// ============================================================================
-
-/** Coordinator-owned per-agent live display state. Only transient UI state. */
-export interface LiveView {
-  activeTools: Map<string, string>;  // keyed by toolName_timestamp
-  responseText: string;
-}
+// --- Types ---
 
 /** Input for spawn(). Built by each caller from its own validation. */
 export interface SpawnIntent extends SpawnConfig {
   type: string;
   prompt: string;
   runInBackground: boolean;
+  /**
+   * Parent run's interrupt signal. The coordinator detaches it if the child
+   * later promotes itself to background through MessageAgent.
+   */
+  signal?: AbortSignal;
   /** Narrowed to required — all callers resolve this before spawn. */
   graceTurns: number;
 }
@@ -40,34 +39,51 @@ export interface SpawnIntent extends SpawnConfig {
 export interface SpawnResult {
   agentId: string;
   record: AgentRecord;
+  isBackground: boolean;
 }
 
-// ============================================================================
-// Constants
-// ============================================================================
+/**
+ * One settlement's delivery, composed while the record is still there to read. The flush sends
+ * this and reads no record, so a Clear inside the batch window cannot retract a promised outcome.
+ */
+interface NudgeMessage {
+  agentId: string;
+  /** The card's box label and the message header's word; never a rendering mode. */
+  kind: "agent" | "workflow";
+  /** The agent type or workflow name the header and the notify fallback name. */
+  label: string;
+  status: AgentStatus;
+  content: string;
+  details: Record<string, unknown>;
+  /** Captured at settlement: the UI-notify fallback needs a live context, not the gone session. */
+  spawnCtx?: ExtensionContext;
+}
+
+// --- Constants ---
 
 /** Batch delay for nudges — only emit one update per batch window (ms). */
 const NUDGE_DELAY_MS = 200;
 
-// ============================================================================
-// SpawnCoordinator
-// ============================================================================
+/** The word each kind wears: the message header's, the card's box label, the notify fallback's. */
+const KIND_LABEL = { agent: "Subagent", workflow: "Workflow" } as const;
+
+// --- SpawnCoordinator ---
 
 export class SpawnCoordinator {
-  /** Per-agent live display state. Widget reads from here + record for stats. */
-  private liveViews = new Map<string, LiveView>();
-
-  /** Agent IDs spawned as background — only these trigger a nudge on completion. */
+  /** Agent IDs spawned as background — the one-shot first-settlement nudge gate; also backs isBackground(). */
   private backgroundAgentIds = new Set<string>();
 
-  /** Captured ExtensionContext per background agent, bound to the spawning session. */
-  private backgroundContexts = new Map<string, ExtensionContext>();
+  /** Pending settlement deliveries, one per agent (the latest wins), batched within the delay window. */
+  private pendingNudges = new Map<string, NudgeMessage>();
 
-  /** Pending nudge agent IDs, batched within the delay window. */
-  private pendingNudges = new Set<string>();
+  /**
+   * Settled agents the user continued from the navigator: that settlement answers the user in the
+   * child view, so it does not nudge the parent agent.
+   */
+  private userContinuations = new Set<string>();
 
-  /** Active nudge timer. */
   private nudgeTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopWaitingForTurn?: () => void;
 
   /** Set during dispose to prevent nudge emission after session replacement. */
   private disposed = false;
@@ -75,34 +91,80 @@ export class SpawnCoordinator {
   constructor(private manager: AgentManager) {}
 
   /**
-   * Spawn + wire tracking + (foreground) await.
-   * Single entry point for LLM tool executor and menu wizard.
+   * Spawn + wire tracking; await completion unless background was requested
+   * or the child's active tools enable parent communication.
    */
-  async spawn(
-    pi: ExtensionAPI,
-    ctx: ExtensionContext,
-    intent: SpawnIntent,
-  ): Promise<SpawnResult> {
+  async spawn(pi: ExtensionAPI, ctx: ExtensionContext, intent: SpawnIntent): Promise<SpawnResult> {
     // Create live view BEFORE spawn so callbacks can close over it
-    const liveView: LiveView = {
-      activeTools: new Map(),
-      responseText: "",
-    };
+    const liveView: LiveView = { activeTools: new Map(), responseText: "" };
     const liveViewCallbacks = this.createLiveViewCallbacks(liveView);
 
-    // Shared config fields (SpawnConfig) pass through unchanged; only the
-    // intent-only fields (type/prompt/runInBackground) need translation.
-    const { type, prompt, runInBackground, ...config } = intent;
+    // SpawnConfig fields pass through unchanged; only the intent-only fields
+    // (type/prompt/runInBackground/signal) are forwarded explicitly.
+    const { type, prompt, runInBackground, signal, ...config } = intent;
+    let agentId: string | undefined;
+    let isBackground = runInBackground;
+    let promotionPending = false;
+    let unsubscribeAgentStart: (() => void) | undefined;
+    let resolveBackgroundReady!: () => void;
+    const backgroundReady = new Promise<void>((resolve) => {
+      resolveBackgroundReady = resolve;
+    });
+    const markBackground = (id: string) => {
+      this.backgroundAgentIds.add(id);
+      this.manager.detachParentInterrupt(id);
+      const record = this.manager.getRecord(id);
+      if (record) {
+        record.display.invocation = { ...record.display.invocation, runInBackground: true };
+      }
+    };
+    const clearAgentStartSubscription = () => {
+      unsubscribeAgentStart?.();
+      unsubscribeAgentStart = undefined;
+    };
+    const promoteToBackground = () => {
+      if (isBackground) return;
+      if (!agentId) {
+        promotionPending = true;
+        return;
+      }
+      const record = this.manager.getRecord(agentId);
+      if (!record || record.lifecycle.status !== "running") return;
+      isBackground = true;
+      clearAgentStartSubscription();
+      markBackground(agentId);
+      resolveBackgroundReady();
+    };
     const spawnOptions: SpawnOptions = {
       ...config,
       isBackground: runInBackground,
+      signal,
       ...liveViewCallbacks,
+      onBackgroundPromotion: promoteToBackground,
+      onSessionCreated: (session) => {
+        if (runInBackground) return;
+        unsubscribeAgentStart = session.subscribe((event) => {
+          if (event.type === "agent_start" && session.getActiveToolNames().includes("MessageAgent")) {
+            promoteToBackground();
+          }
+        });
+      },
     };
 
-    const agentId = this.manager.spawn(pi, ctx, type, prompt, spawnOptions);
-
-    // Register live view
-    this.liveViews.set(agentId, liveView);
+    agentId = this.manager.spawn(pi, ctx, type, prompt, spawnOptions);
+    const record = this.manager.getRecord(agentId)!;
+    if (record.execution.promise) {
+      void record.execution.promise.then(clearAgentStartSubscription, clearAgentStartSubscription);
+    }
+    if (promotionPending) {
+      promotionPending = false;
+      promoteToBackground();
+    }
+    // Spawn-time state rides on the record so it survives settlement: the
+    // live view is re-fed by continuations, and the ctx keeps the UI-notify
+    // fallback reachable for any later nudge (continuations included).
+    record.execution.liveView = liveView;
+    record.execution.spawnCtx = ctx;
 
     // Ensure widget timer is running so it displays the new agent
     // (menu path calls this explicitly, but tool path doesn't)
@@ -112,118 +174,138 @@ export class SpawnCoordinator {
     }
     getNavigator()?.ensureTimer();
 
-    // Track background agents + capture ctx for fallback notification
-    if (intent.runInBackground) {
-      this.backgroundAgentIds.add(agentId);
-      this.backgroundContexts.set(agentId, ctx);
+    if (runInBackground) {
+      markBackground(agentId);
+    } else if (!isBackground) {
+      await Promise.race([record.execution.promise, backgroundReady]);
     }
 
-    const record = this.manager.getRecord(agentId)!;
-
-    if (!intent.runInBackground) {
-      // Foreground: await completion
-      await record.execution.promise;
-
-      // Foreground tool handler reads the result inline on return — mark it
-      // consumed so the cleanup timer may evict the record once it ages out.
-      record.lifecycle.resultConsumed = true;
-
-      // Clean up live view (foreground completion handled inline)
-      this.liveViews.delete(agentId);
-    }
-
-    return { agentId, record };
+    return { agentId, record, isBackground };
   }
 
   /** Read the live view for an agent. Widget calls this. */
   liveView(id: string): LiveView | undefined {
-    return this.liveViews.get(id);
+    return this.manager.getRecord(id)?.execution.liveView;
   }
 
-  /** Route user input to a running or settled subagent session. */
+  /** Route navigator input to a running (steer) or settled (continue) subagent session. */
   async interact(agentId: string, message: string, images?: ImageContent[]): Promise<boolean> {
     const record = this.manager.getRecord(agentId);
     if (!record) return false;
-
-    // Deliver the completed background result before mutating the same record
-    // for an interactive continuation.
-    if (this.pendingNudges.delete(agentId)) {
-      this.emitIndividualNudge(agentId);
+    const continuing = record.lifecycle.status !== "running";
+    if (continuing) this.userContinuations.add(agentId);
+    const accepted = await this.manager.interact(agentId, message, images);
+    if (!accepted) {
+      if (continuing) this.userContinuations.delete(agentId);
+      return false;
     }
-
-    let liveView = this.liveViews.get(agentId);
-    if (!liveView) {
-      liveView = { activeTools: new Map(), responseText: "" };
-      this.liveViews.set(agentId, liveView);
-    }
-
-    const accepted = await this.manager.interact(
-      agentId,
-      message,
-      this.createLiveViewCallbacks(liveView),
-      images,
-    );
-    if (!accepted && record.lifecycle.status !== "running") {
-      this.liveViews.delete(agentId);
-    }
-    if (accepted) {
-      getWidget()?.ensureTimer();
-      getNavigator()?.ensureTimer();
-    }
-    return accepted;
+    getWidget()?.ensureTimer();
+    getNavigator()?.ensureTimer();
+    return true;
   }
 
-  /** Check if an agent was spawned as background. */
   isBackground(agentId: string): boolean {
     return this.backgroundAgentIds.has(agentId);
   }
 
   /**
-   * Schedule a nudge for a background agent.
-   * Batches with NUDGE_DELAY_MS window to coalesce rapid completions.
+   * Enrol a run in the one-shot settlement notification, and nothing else. A workflow run reaches
+   * its outcome as a Nudge either at launch (`run_in_background`) or at a hand-back; neither is a
+   * background spawn, so the launch posture and the interrupt detach `markBackground` performs
+   * would both be lies about how the run was started.
    */
-  scheduleNudge(agentId: string): void {
-    this.pendingNudges.add(agentId);
+  enrollForNudge(agentId: string): void {
+    this.backgroundAgentIds.add(agentId);
+  }
 
+  /** Coalesce rapid completions, keeping the latest settlement per record. */
+  private scheduleNudge(message: NudgeMessage): void {
+    this.pendingNudges.set(message.agentId, message);
+    this.armNudgeTimer();
+  }
+
+  private armNudgeTimer(): void {
     if (this.nudgeTimer) return;
-
     this.nudgeTimer = setTimeout(() => {
       this.nudgeTimer = null;
-      const batch = [...this.pendingNudges];
-      this.pendingNudges.clear();
+      try {
+        const pi = getPiInstance();
+        if (!pi || getSessionCtx()?.isIdle?.() !== false) {
+          this.flushNudges(true);
+          return;
+        }
 
-      for (const id of batch) {
-        this.emitIndividualNudge(id);
+        // Pi can commit the results and continue together at a turn boundary, without its Esc-clearable queue.
+        this.stopWaitingForTurn ??= pi.on("turn_end", (event) => {
+          if (this.flushNudges(false) && event.outcome === "completed") return { continue: true };
+        });
+      } catch {
+        // A stale Pi context or listener registration still gets the normal send / notify fallback.
+        this.flushNudges(false);
+        return;
       }
+      // Work like manual compaction can make Pi busy without emitting a turn boundary.
+      this.armNudgeTimer();
     }, NUDGE_DELAY_MS);
+  }
+
+  /** The last turn boundary may have passed already. Esc still commits results but does not restart the parent. */
+  onParentSettled(aborted: boolean): void {
+    if (aborted || this.stopWaitingForTurn) this.flushNudges(!aborted);
+  }
+
+  private flushNudges(triggerTurn: boolean): boolean {
+    if (this.pendingNudges.size === 0) return false;
+    this.cancelNudgeFlush();
+    const batch = [...this.pendingNudges.values()];
+    this.pendingNudges.clear();
+    let delivered = false;
+    for (const [index, message] of batch.entries()) {
+      if (this.emitIndividualNudge(message, triggerTurn && index === batch.length - 1)) delivered = true;
+    }
+    return delivered;
+  }
+
+  private cancelNudgeFlush(): void {
+    if (this.nudgeTimer) clearTimeout(this.nudgeTimer);
+    this.nudgeTimer = null;
+    this.stopWaitingForTurn?.();
+    this.stopWaitingForTurn = undefined;
+  }
+
+  /** Whether the agent's report has not reached the parent yet: until it has, the parent cannot act on it, so the record must stay resumable. */
+  hasPendingNudge(agentId: string): boolean {
+    return this.pendingNudges.has(agentId);
   }
 
   /**
    * Called by AgentManager's onComplete callback (wired at session_start).
-   * Owns the completion side-effects: nudge scheduling, live-view cleanup.
+   * Owns the completion side-effects: nudge scheduling. The live view stays
+   * on the record — a settled agent can be continued and re-feeds it.
    */
   onAgentComplete(record: AgentRecord): void {
-    // Schedule nudge for background agents
-    if (this.backgroundAgentIds.has(record.id)) {
-      this.scheduleNudge(record.id);
+    if (this.disposed) return;
+    // One-shot background gate: the first settlement of a background agent
+    // nudges and consumes the set entry. Continuation settlements (ordinal
+    // >= 2, written by the manager before this callback fires) nudge for both
+    // spawn classes — the coordinator never observes steers itself.
+    // The user drove this settlement from the navigator: it answers them in the child view, so
+    // neither it nor a later settlement of the same agent nudges the parent agent.
+    if (this.userContinuations.delete(record.id)) {
       this.backgroundAgentIds.delete(record.id);
+      return;
     }
-
-    // Clean up live view
-    this.liveViews.delete(record.id);
+    if (this.backgroundAgentIds.delete(record.id) || record.execution.settlementCount >= 2) {
+      this.scheduleNudge(this.settlementMessage(record));
+    }
   }
 
-  /** Dispose: clear timer, live views, and background tracking. */
   dispose(): void {
-    if (this.nudgeTimer) {
-      clearTimeout(this.nudgeTimer);
-      this.nudgeTimer = null;
-    }
-    this.pendingNudges.clear();
-    this.liveViews.clear();
-    this.backgroundAgentIds.clear();
-    this.backgroundContexts.clear();
     this.disposed = true;
+    this.cancelNudgeFlush();
+    this.pendingNudges.clear();
+    this.backgroundAgentIds.clear();
+    this.userContinuations.clear();
   }
 
   // ── Private ──
@@ -233,10 +315,17 @@ export class SpawnCoordinator {
     return {
       onToolActivity: (activity: ToolActivity) => {
         if (activity.type === "start") {
-          view.activeTools.set(`${activity.toolName}_${Date.now()}`, activity.toolName);
+          // Parallel tool calls can start within the same millisecond, so the call id keeps their keys distinct.
+          view.activeTools.set(activity.toolCallId ?? `${activity.toolName}_${Date.now()}`, activity.toolName);
+        } else if (activity.toolCallId) {
+          view.activeTools.delete(activity.toolCallId);
         } else {
+          // Synthetic end events (e.g. extension-error) carry no call id: clear the oldest call of that tool.
           for (const [key, name] of view.activeTools) {
-            if (name === activity.toolName) { view.activeTools.delete(key); break; }
+            if (name === activity.toolName) {
+              view.activeTools.delete(key);
+              break;
+            }
           }
         }
       },
@@ -246,63 +335,58 @@ export class SpawnCoordinator {
     };
   }
 
-  /** Emit an individual nudge for a completed background agent. */
-  private emitIndividualNudge(agentId: string): void {
-    // Skip if disposed — prevents stale pi usage after session replacement
-    if (this.disposed) return;
+  private emitIndividualNudge(message: NudgeMessage, triggerTurn: boolean): boolean {
+    if (this.disposed) return false;
 
     // Read pi from shell at call time so we get a fresh reference after reload.
     const pi = getPiInstance();
-    if (!pi) return;
-
-    const record = this.manager.getRecord(agentId);
-    if (!record) return;
-
-    const details = buildAgentDetails(record, {
-      includeStats: true,
-      includeStatus: true,
-    });
+    if (!pi) return false;
 
     try {
-      // Pick delivery mode based on parent session state:
-      // - steer: queues while running, delivers before next LLM call
-      // - followUp: waits for agent to finish, then delivers
-      const ctx = getSessionCtx();
-      const parentIdle = ctx?.isIdle?.() ?? true;
-      const deliverAs = parentIdle ? "followUp" : "steer";
-
       pi.sendMessage(
-        {
-          customType: "subagent-result",
-          content: `[Subagent "${record.display.type}" ${record.id.slice(0, SHORT_ID_LENGTH)} ${record.lifecycle.status}]\n\n${formatResultContent(record)}`,
-          details,
-          display: true,
-        },
-        {
-          deliverAs,
-          triggerTurn: true,
-        },
+        { customType: "subagent-result", content: message.content, details: message.details, display: true },
+        { triggerTurn },
       );
-
-      // Full result delivered to the LLM — record is now safe for the cleanup
-      // timer to evict once it ages out.
-      record.lifecycle.resultConsumed = true;
-    } catch (error) {
+      return true;
+    } catch {
       // sendMessage failed (shared runtime overwritten by subagent bindCore).
       // Fall back to UI notification using the captured spawning-session context.
-      const spawnCtx = this.backgroundContexts.get(agentId);
+      const spawnCtx = message.spawnCtx;
       if (spawnCtx?.ui?.notify) {
         try {
           spawnCtx.ui.notify(
-            `[Subagent "${record.display.type}" ${record.lifecycle.status}] Result available`,
+            `[${KIND_LABEL[message.kind]} "${message.label}" ${message.status}] Result available`,
             "info",
           );
         } catch {
           // ctx may also be stale if session was replaced
         }
       }
-    } finally {
-      this.backgroundContexts.delete(agentId);
+      return false;
     }
+  }
+
+  /**
+   * The one message a settlement delivers, for either kind: the run's own header over the text its
+   * owner published. A workflow run has no usage accounting, so its details carry no stats.
+   */
+  private settlementMessage(record: AgentRecord): NudgeMessage {
+    const workflow = record.workflow;
+    const kind: NudgeMessage["kind"] = workflow ? "workflow" : "agent";
+    const label = workflow?.name ?? record.display.type;
+    const status = record.lifecycle.status;
+    const body = formatResultContent(record);
+    // A remote run has no usage accounting: its snapshot asks for none rather than carrying zeros.
+    const details = buildAgentDetails(record, { includeStatus: true, includeStats: !workflow });
+    details.kind = kind;
+    return {
+      agentId: record.id,
+      kind,
+      label,
+      status,
+      content: `[${KIND_LABEL[kind]} "${label}" ${record.id.slice(0, SHORT_ID_LENGTH)} ${status}]\n\n${body}`,
+      details,
+      spawnCtx: record.execution.spawnCtx,
+    };
   }
 }

@@ -1,6 +1,5 @@
-import type { ThinkingLevel } from "../types.js";
+import type { ThinkingChoice, ThinkingLevel } from "../types.ts";
 
-/** Agent type: any string name (built-in defaults or user-defined). */
 export type SubagentType = string;
 
 /** How the subagent system prompt is constructed. */
@@ -16,7 +15,7 @@ export interface AgentConfig {
   /**
    * Controls which tool schemas the LLM sees. Can reference built-in tools
    * and extension tools. true = all, string[] = listed, false = none.
-   * Supports ext/* syntax to include all tools from an extension.
+   * Supports ext/* and ext/all syntax to include all tools from an extension.
    * Mutually exclusive with excludeTools.
    */
   tools?: true | string[] | false;
@@ -30,8 +29,10 @@ export interface AgentConfig {
   skills?: true | string[] | false;
   /** Skills to preload with full content into system prompt. string[] = listed, false/undefined = none */
   preloadSkills?: string[] | false;
+  color?: string;
   model?: string;
-  thinkingLevel?: ThinkingLevel;
+  /** Frontmatter `thinking`: a concrete level, or `parent` to follow the parent session. */
+  thinkingLevel?: ThinkingChoice;
   maxTurns?: number;
   /** Max output tokens per LLM response. Passed to provider as max_tokens or max_completion_tokens. */
   maxTokens?: number;
@@ -39,6 +40,12 @@ export interface AgentConfig {
 
   /** true = this is an embedded default agent (informational) */
   isDefault?: boolean;
+  /** Whether to write a streaming transcript to the output file. Undefined = use global config. */
+  outputTranscript?: boolean;
+  /** Include AGENTS.md context files in this agent's system prompt. Undefined = use global config. */
+  includeContextFiles?: boolean;
+  /** Whether to inherit the parent's system prompt. Undefined = use global systemPromptMode. */
+  includeSystemPrompt?: boolean;
   /** true = agent is hidden from the schema enum but can still be called by name. */
   hidden?: boolean;
   /** Where this agent was loaded from */

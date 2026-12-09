@@ -1,18 +1,18 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vite-plus/test";
 import { writeFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
+  errorMessage,
+  findModelInRegistry,
   isUnsafeName,
   isSymlink,
-  safeReadFile,
-  findModelInRegistry,
   parseModelKey,
-  parseModelSpec,
-  parseThinkingLevel,
-  resolveExactModel,
-  unknownModelError,
-} from "../src/utils.ts";
+  parseThinkingChoice,
+  safeReadFile,
+  summarizeToolArgs,
+} from "../src/utils.js";
 import { tempDirFixture } from "./fixtures";
+import type { Api, Model } from "@earendil-works/pi-ai";
 
 /* ------------------------------------------------------------------ */
 /*  isUnsafeName                                                      */
@@ -130,146 +130,153 @@ describe("safeReadFile", () => {
 });
 
 /* ------------------------------------------------------------------ */
-/*  parseModelKey / findModelInRegistry                               */
+/*  errorMessage                                                      */
 /* ------------------------------------------------------------------ */
 
+describe("errorMessage", () => {
+  it("extracts message from an Error instance", () => {
+    expect(errorMessage(new Error("something failed"))).toBe("something failed");
+  });
+
+  it("converts non-Error values to string", () => {
+    expect(errorMessage("plain string")).toBe("plain string");
+    expect(errorMessage(42)).toBe("42");
+  });
+
+  it("replaces newlines with spaces so multi-line errors do not break TUI layout", () => {
+    const err = new Error("first line\nsecond line\nthird line");
+    expect(errorMessage(err)).toBe("first line second line third line");
+  });
+
+  it("replaces carriage returns", () => {
+    const err = new Error("line1\r\nline2");
+    expect(errorMessage(err)).toBe("line1 line2");
+  });
+
+  it("collapses consecutive newlines into a single space", () => {
+    const err = new Error("a\n\n\nb");
+    expect(errorMessage(err)).toBe("a b");
+  });
+
+  it("trims leading and trailing whitespace", () => {
+    const err = new Error("  leading and trailing  ");
+    expect(errorMessage(err)).toBe("leading and trailing");
+  });
+});
+describe("parseThinkingChoice", () => {
+  it("narrows a valid level string", () => {
+    expect(parseThinkingChoice("high")).toBe("high");
+  });
+
+  it("narrows the `parent` value", () => {
+    expect(parseThinkingChoice("parent")).toBe("parent");
+  });
+
+  it("returns undefined for an invalid level or undefined input", () => {
+    expect(parseThinkingChoice("ultra")).toBeUndefined();
+    expect(parseThinkingChoice("inherit")).toBeUndefined();
+    expect(parseThinkingChoice(undefined)).toBeUndefined();
+  });
+});
+
 describe("parseModelKey", () => {
-  it("parses provider/model-id", () => {
-    expect(parseModelKey("cpa-responses/grok-4.5")).toEqual({
-      provider: "cpa-responses",
-      modelId: "grok-4.5",
+  it("splits provider/model-id", () => {
+    expect(parseModelKey("anthropic/claude-sonnet-4-6")).toEqual({
+      provider: "anthropic",
+      modelId: "claude-sonnet-4-6",
     });
   });
 
-  it("returns null for bare model id", () => {
-    expect(parseModelKey("grok-4.5")).toBeNull();
-  });
-});
-
-describe("parseModelSpec", () => {
-  it("parses bare model id", () => {
-    expect(parseModelSpec("grok-4.5")).toEqual({ modelRef: "grok-4.5" });
-  });
-
-  it("parses provider/model-id", () => {
-    expect(parseModelSpec("cpa-responses/grok-4.5")).toEqual({
-      modelRef: "cpa-responses/grok-4.5",
-    });
-  });
-
-  it("parses model:thinking shorthand", () => {
-    expect(parseModelSpec("grok-4.5:low")).toEqual({
-      modelRef: "grok-4.5",
-      thinkingFromModel: "low",
-    });
-  });
-
-  it("parses provider/model:thinking shorthand", () => {
-    expect(parseModelSpec("cpa-responses/grok-4.5:high")).toEqual({
-      modelRef: "cpa-responses/grok-4.5",
-      thinkingFromModel: "high",
-    });
-  });
-
-  it("accepts free-form thinking suffix not in the known list", () => {
-    expect(parseModelSpec("grok-4.5:custom-level")).toEqual({
-      modelRef: "grok-4.5",
-      thinkingFromModel: "custom-level",
-    });
-  });
-
-  it("does not split when thinking suffix is empty", () => {
-    expect(parseModelSpec("grok-4.5:")).toEqual({ modelRef: "grok-4.5:" });
-  });
-
-  it("returns undefined modelRef for empty input", () => {
-    expect(parseModelSpec(undefined)).toEqual({ modelRef: undefined });
-    expect(parseModelSpec("  ")).toEqual({ modelRef: undefined });
-  });
-});
-
-describe("parseThinkingLevel", () => {
-  it("accepts known levels", () => {
-    expect(parseThinkingLevel("low")).toBe("low");
-    expect(parseThinkingLevel("xhigh")).toBe("xhigh");
-    expect(parseThinkingLevel("max")).toBe("max");
-  });
-
-  it("accepts free-form levels", () => {
-    expect(parseThinkingLevel("custom-level")).toBe("custom-level");
-  });
-
-  it("rejects empty / whitespace", () => {
-    expect(parseThinkingLevel(undefined)).toBeUndefined();
-    expect(parseThinkingLevel("")).toBeUndefined();
-    expect(parseThinkingLevel("   ")).toBeUndefined();
-  });
-});
-
-describe("resolveExactModel", () => {
-  const parent = { provider: "test", id: "parent-model" };
-  const grok = { provider: "cpa-responses", id: "grok-4.5" };
-
-  const registry = {
-    find: (provider: string, modelId: string) => {
-      if (provider === "cpa-responses" && modelId === "grok-4.5") return grok;
-      if (provider === "test" && modelId === "parent-model") return parent;
-      return undefined;
-    },
-    getAvailable: () => [grok, parent],
-  };
-
-  it("resolves provider/model-id via find", () => {
-    expect(resolveExactModel("cpa-responses/grok-4.5", registry)).toBe(grok);
-  });
-
-  it("resolves bare model id with exact id match only", () => {
-    expect(resolveExactModel("grok-4.5", registry)).toBe(grok);
-  });
-
-  it("returns undefined for unknown bare id (no silent fallback)", () => {
-    expect(resolveExactModel("unknown-model", registry)).toBeUndefined();
-  });
-
-  it("returns undefined for unknown provider/id", () => {
-    expect(resolveExactModel("cpa-responses/nope", registry)).toBeUndefined();
+  it("returns null without a slash or with an empty provider", () => {
+    expect(parseModelKey("no-slash")).toBeNull();
+    expect(parseModelKey("/leading-slash")).toBeNull();
   });
 });
 
 describe("findModelInRegistry", () => {
-  const parent = { provider: "test", id: "parent-model" };
-  const grok = { provider: "cpa-responses", id: "grok-4.5" };
+  function makeModel(overrides: Partial<Model<Api>> = {}): Model<Api> {
+    return {
+      id: "claude",
+      name: "Claude",
+      api: "anthropic-messages",
+      provider: "anthropic",
+      baseUrl: "https://api.anthropic.com/v1",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 8_192,
+      ...overrides,
+    };
+  }
 
+  const registryModel = makeModel();
   const registry = {
-    find: (provider: string, modelId: string) => {
-      if (provider === "cpa-responses" && modelId === "grok-4.5") return grok;
-      if (provider === "test" && modelId === "parent-model") return parent;
-      return undefined;
-    },
-    getAvailable: () => [grok, parent],
+    find: (provider: string, modelId: string) =>
+      provider === "anthropic" && modelId === "claude" ? registryModel : undefined,
   };
+  const fallback = makeModel({ id: "model", name: "Fallback", provider: "fallback" });
 
-  it("returns fallback when modelStr is undefined", () => {
-    expect(findModelInRegistry(undefined, registry, parent)).toBe(parent);
+  it("returns the registry model when found", () => {
+    expect(findModelInRegistry("anthropic/claude", registry, fallback)).toBe(registryModel);
   });
 
-  it("resolves provider/model-id via find", () => {
-    expect(findModelInRegistry("cpa-responses/grok-4.5", registry, parent)).toBe(grok);
-  });
-
-  it("resolves bare model id via getAvailable", () => {
-    expect(findModelInRegistry("grok-4.5", registry, parent)).toBe(grok);
-  });
-
-  it("falls back when bare id is unknown", () => {
-    expect(findModelInRegistry("unknown-model", registry, parent)).toBe(parent);
+  it("falls back for unknown, unparseable, or missing model strings", () => {
+    expect(findModelInRegistry("openai/gpt", registry, fallback)).toBe(fallback);
+    expect(findModelInRegistry("nope", registry, fallback)).toBe(fallback);
+    expect(findModelInRegistry(undefined, registry, fallback)).toBe(fallback);
   });
 });
 
-describe("unknownModelError", () => {
-  it("mentions the unknown id and list-models guidance", () => {
-    const msg = unknownModelError("nope");
-    expect(msg).toContain("nope");
-    expect(msg).toContain("list-models");
+describe("summarizeToolArgs", () => {
+  it("keeps whole values when full is asked for, except a heredoc body", () => {
+    const long = "y".repeat(500);
+    expect(summarizeToolArgs("custom", { note: long }, { full: true })).toBe(`(${JSON.stringify(long)})`);
+    expect(summarizeToolArgs("bash", { command: "cat <<EOF\nline\nEOF" }, { full: true })).toBe('("cat")');
+    expect(summarizeToolArgs("bash", { command: long })).not.toBe(`(${JSON.stringify(long)})`); // collapsed cuts
+  });
+
+  it("returns empty string for no or empty args", () => {
+    expect(summarizeToolArgs("read", undefined)).toBe("");
+    expect(summarizeToolArgs("read", {})).toBe("");
+  });
+
+  it("summarizes read as the path", () => {
+    expect(summarizeToolArgs("read", { path: "/a/b.txt" })).toBe('("/a/b.txt")');
+  });
+
+  it("summarizes write as path and content size", () => {
+    expect(summarizeToolArgs("write", { path: "/a/b.txt", content: "hello" })).toBe('("/a/b.txt", 5 chars)');
+  });
+
+  it("summarizes edit as path and edit count", () => {
+    expect(summarizeToolArgs("edit", { path: "/a/b.txt", edits: [{}, {}] })).toBe('("/a/b.txt", 2 edits)');
+  });
+
+  it("strips heredocs from bash commands", () => {
+    expect(summarizeToolArgs("bash", { command: "cat <<EOF\nline\nEOF" })).toBe('("cat")');
+  });
+
+  it("truncates long bash commands to 350 chars plus ellipsis", () => {
+    const command = "echo " + "x".repeat(400);
+    expect(summarizeToolArgs("bash", { command })).toBe('("echo ' + "x".repeat(345) + '…")');
+  });
+
+  it("summarizes grep and rg as pattern and path", () => {
+    expect(summarizeToolArgs("grep", { pattern: "foo", path: "/a" })).toBe('("foo", "/a")');
+    expect(summarizeToolArgs("rg", { pattern: "foo", path: "/a" })).toBe('("foo", "/a")');
+  });
+
+  it("renders a single default arg as a shorthand", () => {
+    expect(summarizeToolArgs("custom", { query: "x" })).toBe('("x")');
+  });
+
+  it("JSON-dumps multi-arg tools", () => {
+    expect(summarizeToolArgs("custom", { a: 1, b: "x" })).toBe(' {"a":1,"b":"x"}');
+  });
+
+  it("truncates a long single default string arg with the ellipsis character", () => {
+    const val = "y".repeat(500);
+    expect(summarizeToolArgs("custom", { note: val })).toBe("(" + JSON.stringify("y".repeat(350) + "…") + ")");
   });
 });

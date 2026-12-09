@@ -1,20 +1,22 @@
 /**
  * worktree-widget-display.test.ts — Acceptance tests for worktree label in widget.
  *
- * Verifies:
- *   - Full mode shows worktreeLabel on the agent's continuation line
- *   - Compact mode does NOT show worktreeLabel
- *   - Worktree label renders for running and finished agents
- *   - Parallel agents with different worktree labels are distinguishable
- *
- * Follows agent-widget.test.ts patterns: uses makeMockManager, makeMockTheme,
- * direct renderWidget calls.
+ * Follows agent-widget.test.ts patterns: shared widget-helpers factories,
+ * rendering through the public update() seam.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
+import { agentConfigMock } from "../agent-types-mock.js";
 import type { AgentManager } from "../../src/agents/agent-manager.js";
-import type { LiveView } from "../../src/spawn/spawn-coordinator.js";
+import type { LiveView } from "../../src/types.js";
 import { AgentWidget } from "../../src/ui/agent-widget.js";
+import {
+  makeMockManager,
+  renderWidgetLines,
+  makeRunningAgent,
+  makeFinishedAgent,
+  makeActivity,
+} from "./widget-helpers.js";
 
 /* ------------------------------------------------------------------ */
 /*  Mock setup (same as agent-widget.test.ts)                         */
@@ -27,91 +29,13 @@ vi.mock("../../src/agents/agent-types.js", () => ({
     maxTurns: undefined,
     thinkingLevel: undefined,
   }),
+  getAgentConfig: agentConfigMock(),
 }));
 
 vi.mock("@earendil-works/pi-tui", () => ({
-  truncateToWidth: (text: string, width: number) => text,
+  truncateToWidth: (text: string, _width: number) => text,
+  visibleWidth: (text: string) => text.length,
 }));
-
-/* ------------------------------------------------------------------ */
-/*  Factories                                                         */
-/* ------------------------------------------------------------------ */
-
-function makeMockManager(agents: any[], totalAgentCost = 0): AgentManager {
-  return {
-    listAgents: () => agents,
-    getAgent: () => undefined,
-    setConcurrency: () => {},
-    getTotalAgentCost: () => totalAgentCost,
-    getUnaccountedAgentCost: (id: string) =>
-      agents.find(agent => agent.id === id)?.stats.lifetimeUsage.cost ?? 0,
-  } as any as AgentManager;
-}
-
-function makeMockTheme(): any {
-  return {
-    fg: (color: string, text: string) => `[${color}:${text}]`,
-    bold: (text: string) => `**${text}**`,
-  };
-}
-
-function makeMockTUI(): any {
-  return { terminal: { columns: 200 } };
-}
-
-function makeRunningAgent(id: string, type: string = "builder", worktreeLabel?: string): any {
-  return {
-    id,
-    display: {
-      type,
-      description: `Test agent ${id}`,
-      worktreeLabel,
-    },
-    lifecycle: {
-      status: "running",
-      startedAt: Date.now() - 60000,
-    },
-    execution: {},
-    stats: {
-      toolUses: 5,
-      compactionCount: 0,
-      lifetimeUsage: { input: 1000, output: 500, cacheWrite: 0, cost: 0 },
-      turnCount: 3,
-      maxTurns: 30,
-    },
-  };
-}
-
-function makeFinishedAgent(id: string, type: string = "builder", worktreeLabel?: string): any {
-  return {
-    id,
-    display: {
-      type,
-      description: `Finished agent ${id}`,
-      worktreeLabel,
-    },
-    lifecycle: {
-      status: "completed",
-      startedAt: Date.now() - 120000,
-      completedAt: Date.now() - 60000,
-    },
-    execution: {},
-    stats: {
-      toolUses: 10,
-      compactionCount: 0,
-      lifetimeUsage: { input: 2000, output: 1000, cacheWrite: 0, cost: 0 },
-      turnCount: 8,
-      maxTurns: 30,
-    },
-  };
-}
-
-function makeActivity(_agentId: string): LiveView {
-  return {
-    activeTools: new Map([["read", "reading"]]),
-    responseText: "",
-  };
-}
 
 /* ------------------------------------------------------------------ */
 /*  Tests                                                             */
@@ -129,71 +53,69 @@ describe("widget worktree label — full mode", () => {
     widget.setCompactMode(false);
   });
 
-  it("shows worktreeLabel on the continuation line for a running agent", () => {
-    const agent = makeRunningAgent("a1", "builder", "feature/packages/web");
+  it("shows worktreeLabel on the metadata line for a running agent", () => {
+    const agent = makeRunningAgent("a1", { worktreeLabel: "feature/packages/web" });
     activity.set("a1", makeActivity("a1"));
-    (manager as any).listAgents = () => [agent];
+    manager.listAgents = () => [agent];
 
-    const lines = (widget as any).renderWidget(makeMockTUI(), makeMockTheme());
-    // The continuation line (after header) should contain the worktree label
-    const continuationLine = lines.find((l: string) => l.includes("feature/packages/web"));
-    expect(continuationLine).toBeDefined();
-    expect(continuationLine).toContain("@");
+    const lines = renderWidgetLines(widget);
+    const metadataLine = lines.find((l: string) => l.includes("feature/packages/web"));
+    expect(metadataLine).toBeDefined();
+    expect(metadataLine).toContain("@");
   });
 
   it("shows worktreeLabel for a finished agent", () => {
-    const agent = makeFinishedAgent("a1", "builder", "feature");
-    widget.markFinished("a1");
-    (manager as any).listAgents = () => [agent];
+    const agent = makeFinishedAgent("a1", { worktreeLabel: "feature" });
+    manager.listAgents = () => [agent];
 
-    const lines = (widget as any).renderWidget(makeMockTUI(), makeMockTheme());
+    const lines = renderWidgetLines(widget);
     const hasLabel = lines.some((l: string) => l.includes("feature"));
     expect(hasLabel).toBe(true);
   });
 
   it("does not show worktreeLabel when agent has no worktree", () => {
-    const agent = makeRunningAgent("a1", "builder"); // no worktreeLabel
+    const agent = makeRunningAgent("a1"); // no worktreeLabel
     activity.set("a1", makeActivity("a1"));
-    (manager as any).listAgents = () => [agent];
+    manager.listAgents = () => [agent];
 
-    const lines = (widget as any).renderWidget(makeMockTUI(), makeMockTheme());
-    // Should not crash — just no worktree-specific content
+    const lines = renderWidgetLines(widget);
+    // No worktree label anywhere: a stray "@undefined" (or any @-prefixed
+    // garbage) must not render.
     expect(lines.length).toBeGreaterThan(0);
+    expect(lines.join(" ")).not.toContain("@");
   });
 
-  it("shows worktreeLabel and tail -f on the same continuation line", () => {
-    const agent = makeRunningAgent("a1", "builder", "feature");
+  it("shows worktreeLabel and tail -f on the same metadata line", () => {
+    const agent = makeRunningAgent("a1", { worktreeLabel: "feature" });
     agent.display.outputFile = "/tmp/pi-agent-outputs/test.log";
     activity.set("a1", makeActivity("a1"));
-    (manager as any).listAgents = () => [agent];
+    manager.listAgents = () => [agent];
 
-    const lines = (widget as any).renderWidget(makeMockTUI(), makeMockTheme());
-    // Both @ feature and tail -f should be on the same continuation line
-    const combinedLine = lines.find(
-      (l: string) => l.includes("@feature") && l.includes("tail -f"),
-    );
+    const lines = renderWidgetLines(widget);
+    // Both @ feature and tail -f should be on the same metadata line
+    const combinedLine = lines.find((l: string) => l.includes("@feature") && l.includes("tail -f"));
     expect(combinedLine).toBeDefined();
   });
 
   it("shows worktreeLabel on its own line when no outputFile", () => {
-    const agent = makeRunningAgent("a1", "builder", "feature");
+    const agent = makeRunningAgent("a1", { worktreeLabel: "feature" });
     activity.set("a1", makeActivity("a1"));
-    (manager as any).listAgents = () => [agent];
+    manager.listAgents = () => [agent];
 
-    const lines = (widget as any).renderWidget(makeMockTUI(), makeMockTheme());
+    const lines = renderWidgetLines(widget);
     const labelLine = lines.find((l: string) => l.includes("@feature"));
     expect(labelLine).toBeDefined();
     expect(labelLine).not.toContain("tail -f");
   });
 
   it("shows distinct worktree labels for parallel agents with different worktrees", () => {
-    const a1 = makeRunningAgent("a1", "builder", "feature");
-    const a2 = makeRunningAgent("a2", "builder", "bugfix");
+    const a1 = makeRunningAgent("a1", { worktreeLabel: "feature" });
+    const a2 = makeRunningAgent("a2", { worktreeLabel: "bugfix" });
     activity.set("a1", makeActivity("a1"));
     activity.set("a2", makeActivity("a2"));
-    (manager as any).listAgents = () => [a1, a2];
+    manager.listAgents = () => [a1, a2];
 
-    const lines = (widget as any).renderWidget(makeMockTUI(), makeMockTheme());
+    const lines = renderWidgetLines(widget);
     const hasFeature = lines.some((l: string) => l.includes("feature"));
     const hasBugfix = lines.some((l: string) => l.includes("bugfix"));
     expect(hasFeature).toBe(true);
@@ -215,32 +137,30 @@ describe("widget worktree label — compact mode", () => {
   });
 
   it("does NOT show worktreeLabel in compact mode for a running agent", () => {
-    const agent = makeRunningAgent("a1", "builder", "feature/packages/web");
+    const agent = makeRunningAgent("a1", { worktreeLabel: "feature/packages/web" });
     activity.set("a1", makeActivity("a1"));
-    (manager as any).listAgents = () => [agent];
+    manager.listAgents = () => [agent];
 
-    const lines = (widget as any).renderWidget(makeMockTUI(), makeMockTheme());
+    const lines = renderWidgetLines(widget);
     const hasLabel = lines.some((l: string) => l.includes("feature/packages/web"));
     expect(hasLabel).toBe(false);
   });
 
   it("does NOT show worktreeLabel in compact mode for a finished agent", () => {
-    const agent = makeFinishedAgent("a1", "builder", "feature");
-    widget.markFinished("a1");
-    (manager as any).listAgents = () => [agent];
+    const agent = makeFinishedAgent("a1", { worktreeLabel: "feature" });
+    manager.listAgents = () => [agent];
 
-    const lines = (widget as any).renderWidget(makeMockTUI(), makeMockTheme());
+    const lines = renderWidgetLines(widget);
     const hasLabel = lines.some((l: string) => l.includes("feature"));
     expect(hasLabel).toBe(false);
   });
 
   it("compact mode still shows agent activity without worktree label", () => {
-    const agent = makeRunningAgent("a1", "builder", "feature");
+    const agent = makeRunningAgent("a1", { worktreeLabel: "feature" });
     activity.set("a1", makeActivity("a1"));
-    (manager as any).listAgents = () => [agent];
+    manager.listAgents = () => [agent];
 
-    const lines = (widget as any).renderWidget(makeMockTUI(), makeMockTheme());
-    // Should still have agent type and activity visible
+    const lines = renderWidgetLines(widget);
     expect(lines.some((l: string) => l.includes("reading"))).toBe(true);
   });
 });

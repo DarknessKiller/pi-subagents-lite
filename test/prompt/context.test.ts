@@ -1,9 +1,18 @@
-import { describe, expect, it } from "vitest";
+/**
+ * context.test.ts — Tests for conversation context helpers.
+ */
+
+import { describe, it, expect } from "vite-plus/test";
 import { extractText } from "../../src/prompt/context.js";
+
+/* ------------------------------------------------------------------ */
+/*  extractText                                                        */
+/* ------------------------------------------------------------------ */
 
 describe("extractText", () => {
   it("extracts text from a simple content array", () => {
-    expect(extractText([{ type: "text", text: "Hello world" }])).toBe("Hello world");
+    const content = [{ type: "text", text: "Hello world" }];
+    expect(extractText(content)).toBe("Hello world");
   });
 
   it("joins multiple text blocks with newlines", () => {
@@ -23,11 +32,11 @@ describe("extractText", () => {
     expect(extractText(content)).toBe("Visible");
   });
 
-  it("returns an empty string for an empty array", () => {
+  it("returns empty string for empty array", () => {
     expect(extractText([])).toBe("");
   });
 
-  it("handles null text fields consistently", () => {
+  it("handles null/undefined text fields", () => {
     const content = [
       { type: "text", text: null },
       { type: "text", text: "Valid" },

@@ -1,18 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 import manifest from "../package.json";
 
+// The pi runtime supplies these to an extension; the package must declare
+// them as peers (any range) and never bundle them as runtime dependencies.
 const hostProvidedPackages = [
-    "@earendil-works/pi-agent-core",
-    "@earendil-works/pi-ai",
-    "@earendil-works/pi-coding-agent",
-    "@earendil-works/pi-tui",
-    "@sinclair/typebox",
+  "@earendil-works/pi-ai",
+  "@earendil-works/pi-coding-agent",
+  "@earendil-works/pi-tui",
+  "typebox",
 ];
 
 describe("extension package manifest", () => {
-    it.each(hostProvidedPackages)("declares %s as a host-provided peer", (packageName) => {
-        expect(manifest).toHaveProperty(["peerDependencies", packageName], "*");
-        expect(manifest).not.toHaveProperty(["dependencies", packageName]);
-        expect(manifest).toHaveProperty(["devDependencies", packageName]);
-    });
+  it.each(hostProvidedPackages)("declares %s as a host-provided peer", (packageName) => {
+    expect(manifest.peerDependencies).toHaveProperty(packageName);
+    expect(manifest.dependencies ?? {}).not.toHaveProperty(packageName);
+  });
 });

@@ -5,41 +5,78 @@
  * the UI layer. Previously scattered across agent-widget.ts, output-file.ts,
  * and agent-types.ts by historical accident.
  *
- * Pure functions — no module-level state, no side effects.
+ * Display formatting helpers with minimal runtime dependencies (config store, agent registry).
+ *
+ * Color-gated functions use applyAgentColor to check the showAgentColors toggle
+ * via getStore() and disable agent-specific coloring globally.
  */
 
-import { getConfig } from "../agents/agent-types.js";
-import type { SubagentType } from "../agents/types.js";
-import type { Theme } from "./types.js";
-import { formatTokens, formatCost } from "../agents/usage.js";
+import { getAgentConfig } from "../agents/agent-types.ts";
+import { agentColorAnsi } from "../agent-color.ts";
+import { getStore } from "../shell.ts";
+import type { SubagentType, AgentInvocation } from "../agents/types.ts";
+import type { AgentRecord, AgentStatus, WorkflowRunInfo } from "../types.ts";
+import { SHORT_ID_LENGTH } from "../types.ts";
+import type { Theme } from "./types.ts";
+import { formatTokens, formatCost } from "../agents/usage.ts";
+import type { ModelThinkingPlacement } from "../config/types.ts";
 
-/** Truncate a description string to `maxLen` characters, appending "..." if truncated. */
-export function truncateDesc(text: string, maxLen: number): string {
-  return text.length > maxLen ? text.slice(0, maxLen - 3) + "..." : text;
+// ---- Agent color toggle ----
+
+/** Wrap text with an agent's ANSI color when showAgentColors is ON and a color is available.
+ * @param text the text to wrap
+ * @param ansiColor raw ANSI foreground code from agentColorAnsi()
+ * @param fallback called when colors are off or no agent color is configured
+ */
+export function applyAgentColor(text: string, ansiColor: string, fallback: () => string): string {
+  if (!getStore().agent.showAgentColors) return fallback();
+  return ansiColor ? `${ansiColor}${text}\u001b[39m` : fallback();
 }
 
-/** Max length for a truncated command in tool arg summaries. */
-const MAX_COMMAND_DISPLAY_LENGTH = 100;
+// ---- Status icons ----
 
-/** Max length for a truncated string value in default tool arg summaries. */
-const MAX_DEFAULT_STRING_DISPLAY_LENGTH = 200;
+/** The theme color a status is marked with. */
+export type StatusColor = "accent" | "success" | "warning" | "error" | "dim";
+
+/** Single source of truth for per-agent status icons, shared by the tool call lines,
+ * the subagent status widget, and the conversation viewer. */
+const STATUS_ICON: Record<AgentStatus, { icon: string; color: StatusColor }> = {
+  queued: { icon: "◆", color: "accent" },
+  running: { icon: "◈", color: "accent" },
+  completed: { icon: "✓", color: "success" },
+  turn_limited: { icon: "✓", color: "warning" },
+  error: { icon: "✗", color: "error" },
+  aborted: { icon: "✗", color: "error" },
+  stopped: { icon: "■", color: "dim" },
+};
+
+/** The color a status is marked with, or undefined for a status this table does not know. */
+export function statusColor(status: string | undefined): StatusColor | undefined {
+  return STATUS_ICON[status as AgentStatus]?.color;
+}
+
+/** Colored icon for an agent status, or a plain ▸ when no status is known yet.
+ * When agentType has a configured color, the icon is tinted with that color
+ * instead of the theme's status color. */
+export function statusIcon(status: string | undefined, theme: Theme, agentType?: string): string {
+  const entry = STATUS_ICON[status as AgentStatus];
+  if (!entry) return "▸";
+  return applyAgentColor(entry.icon, agentColorAnsi(agentType), () => theme.fg(entry.color, entry.icon));
+}
 
 // ---- Internal helpers (used by buildStatsParts) ----
-
-/** Stats line separator with spaces on both sides for readability. */
-export const STATS_SEP = " · ";
 
 /**
  * Token count with optional context-fill % and compaction-count annotations.
  * Thresholds for percent: <70% dim, 70–85% warning, ≥85% error.
  * Compaction count rendered as `↻ N` in dim.
  *
- *   "↑12k ↓8k"                         — no annotations
- *   "↑12k ↓8k · 45%"                   — percent only
- *   "↑12k ↓8k · ↻ 2"                   — compactions only (e.g. right after compact)
- *   "↑12k ↓8k · 45% · ↻ 2"             — both
+ *   "↑12k↓8k"                    — no annotations
+ *   "↑12k↓8k 45%"                — percent only
+ *   "↑12k↓8k ↻ 2"                 — compactions only (e.g. right after compact)
+ *   "↑12k↓8k 45% ↻ 2"             — both
  */
-function formatSessionTokens(
+export function formatSessionTokens(
   inputTokens: number,
   outputTokens: number,
   percent: number | null,
@@ -49,8 +86,7 @@ function formatSessionTokens(
   const tokenParts: string[] = [];
   if (inputTokens > 0) tokenParts.push(`↑${formatTokens(inputTokens, true)}`);
   if (outputTokens > 0) tokenParts.push(`↓${formatTokens(outputTokens, true)}`);
-  // Space between ↑ and ↓ so the pair is readable without feeling glued.
-  const tokenStr = tokenParts.join(" ");
+  const tokenStr = tokenParts.join("");
   const annot: string[] = [];
   if (percent !== null) {
     const color = percent >= 85 ? "error" : percent >= 70 ? "warning" : "dim";
@@ -60,14 +96,15 @@ function formatSessionTokens(
     annot.push(theme.fg("dim", `↻ ${compactions}`));
   }
   if (annot.length === 0) return tokenStr;
-  return `${tokenStr}${STATS_SEP}${annot.join(STATS_SEP)}`;
+  const annotationStr = annot.join(" ");
+  return tokenStr ? `${tokenStr} ${annotationStr}` : annotationStr;
 }
 
 /** Format turn count with optional max limit. Shows max when >= 80% of limit. */
 function formatTurns(turnCount: number, maxTurns: number | null | undefined, theme: Theme): string {
-  if (maxTurns == null) return `${turnCount}⟳`;
+  if (maxTurns == null) return `${turnCount}⟳ `;
   const ratio = turnCount / maxTurns;
-  const text = ratio >= 0.8 ? `${turnCount}≤${maxTurns}⟳` : `${turnCount}⟳`;
+  const text = ratio >= 0.8 ? `${turnCount}≤${maxTurns}⟳ ` : `${turnCount}⟳ `;
   if (ratio >= 1) return theme.fg("error", text);
   if (ratio >= 0.8) return theme.fg("warning", text);
   return text;
@@ -92,6 +129,22 @@ export function formatMs(ms: number): string {
   return parts.join(" ");
 }
 
+/** Omit durations below 100ms. */
+export function formatToolDuration(ms: number): string | undefined {
+  if (ms < 100) return undefined;
+
+  const elapsedMs = Math.round(ms);
+  const seconds = elapsedMs / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+
+  const totalSeconds = Math.floor(seconds);
+  const minutes = Math.floor(totalSeconds / 60);
+  const remainder = totalSeconds % 60;
+  if (minutes < 60) return `${minutes}m ${remainder}s`;
+
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${remainder}s`;
+}
+
 /** Visibility flags for stats parts. All default to true. */
 export interface StatsVisibility {
   showTools?: boolean;
@@ -101,14 +154,13 @@ export interface StatsVisibility {
   showContext?: boolean;
   showCost?: boolean;
   showTime?: boolean;
+  showModel?: boolean;
+  showThinking?: boolean;
 }
 
 /**
- * Build common stats parts: model · thinking · calls · turns · tokens · cost · time.
- * Shared by AgentWidget and index.ts for consistent stats display.
- *
- * @param visible - Optional visibility flags. All default to true for backward compatibility.
- * @param durationMs - Optional duration in ms. When provided and showTime is not false, appends formatted time.
+ * Build common stats parts: toolUses · turns · input↓ output with context % · cost · time.
+ * Shared by the widget, viewer, and renderer for consistent stats display.
  */
 export function buildStatsParts(
   args: {
@@ -121,33 +173,20 @@ export function buildStatsParts(
     compactions: number;
     cost?: number;
     durationMs?: number;
-    /** Model id, e.g. "grok-4.5". Shown before calls. */
-    modelName?: string;
-    /** Thinking level, e.g. "high". Shown as its own part after model. */
-    thinkingLevel?: string;
   },
   theme: Theme,
   visible?: StatsVisibility,
 ): string[] {
   const parts: string[] = [];
-  // Model and thinking are separate parts so join(STATS_SEP) yields "grok-4.5 · low".
-  if (args.modelName) parts.push(theme.fg("dim", args.modelName));
-  if (args.thinkingLevel) parts.push(theme.fg("dim", args.thinkingLevel));
-  if (visible?.showTools !== false && args.toolUses > 0) parts.push(`${args.toolUses} calls`);
-  if (visible?.showTurns !== false && args.turnCount != null) parts.push(formatTurns(args.turnCount, args.maxTurns, theme));
-  if (visible?.showInput !== false || visible?.showOutput !== false) {
-    const showIn = visible?.showInput !== false;
-    const showOut = visible?.showOutput !== false;
-    const inputTokens = showIn ? args.input : 0;
-    const outputTokens = showOut ? args.output : 0;
-    if (inputTokens > 0 || outputTokens > 0) {
-      parts.push(formatSessionTokens(
-        inputTokens, outputTokens,
-        visible?.showContext !== false ? args.contextPercent : null,
-        theme,
-        visible?.showContext !== false ? args.compactions : 0,
-      ));
-    }
+  if (visible?.showTools !== false && args.toolUses > 0) parts.push(`${args.toolUses}⚒ `);
+  if (visible?.showTurns !== false && args.turnCount != null)
+    parts.push(formatTurns(args.turnCount, args.maxTurns, theme));
+  const inputTokens = visible?.showInput !== false ? args.input : 0;
+  const outputTokens = visible?.showOutput !== false ? args.output : 0;
+  const contextPercent = visible?.showContext !== false ? args.contextPercent : null;
+  const compactions = visible?.showContext !== false ? args.compactions : 0;
+  if (inputTokens > 0 || outputTokens > 0 || contextPercent !== null || compactions > 0) {
+    parts.push(formatSessionTokens(inputTokens, outputTokens, contextPercent, theme, compactions));
   }
   if (visible?.showCost !== false && args.cost != null && args.cost > 0) parts.push(formatCost(args.cost));
   if (visible?.showTime !== false && args.durationMs != null) parts.push(formatMs(args.durationMs));
@@ -155,68 +194,239 @@ export function buildStatsParts(
 }
 
 /** Get display name for any agent type (built-in or custom). */
-export function getDisplayName(type: SubagentType): string {
-  return getConfig(type).displayName;
+export function getDisplayName(type: SubagentType, fallback = "Agent"): string {
+  const config = getAgentConfig(type);
+  return config?.displayName ?? config?.name ?? fallback;
+}
+
+/** What a Workflow run is called: its workflow's name, and the fact that it is a run of one. */
+export function workflowDisplayName(workflow: WorkflowRunInfo): string {
+  return `${workflow.name} workflow`;
 }
 
 /**
- * Summarize tool arguments for log-friendly display.
- *
- * Heavy tools (read, write, edit, bash, grep, rg) get compact summaries.
- * Other tools fall back to the default JSON formatting.
+ * The name a record's row calls it. A Workflow run names its workflow and says what it is: no agent
+ * config stands behind it, so the agent naming would call every run "Agent". Every other record
+ * keeps the name the surface already used for it, passed in as `name`.
  */
-export function summarizeToolArgs(name: string, rawArgs: Record<string, unknown> | undefined): string {
-  if (!rawArgs || typeof rawArgs !== "object" || Object.keys(rawArgs).length === 0) return "";
+export function recordDisplayName(record: AgentRecord, name: string): string {
+  return record.workflow ? workflowDisplayName(record.workflow) : name;
+}
 
-  switch (name) {
-    case "read": {
-      // read("/path/to/file") — just the path
-      const path = typeof rawArgs.path === "string" ? rawArgs.path : "";
-      return `(${JSON.stringify(path)})`;
+/** The row one record paints for itself: its id, what it is, and its lifecycle status. Nothing else
+ * may stand where the status is, because a live run's state is the record's, not a surface's guess. */
+function recordRow(record: AgentRecord): string {
+  const shortId = record.id.slice(0, SHORT_ID_LENGTH);
+  return `${shortId} (${recordDisplayName(record, record.display.type)}) ${record.lifecycle.status}`;
+}
+
+/** The record's row with its live note riding it, in the one shape every surface joins them in. A
+ * surface that budgets one physical row asks for `oneLine`; one with no row budget prints the note
+ * exactly as its writer left it. */
+export function notedRow(record: AgentRecord, { oneLine = false }: { oneLine?: boolean } = {}): string {
+  const note = record.workflow?.note;
+  if (!note) return recordRow(record);
+  return `${recordRow(record)} ${oneLine ? oneRowText(note) : note}`;
+}
+
+/** Every non-empty line of `text`, folded onto one. */
+function oneRowText(text: string): string {
+  return text
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .join(" ");
+}
+
+/** Colored bullet prefix for agent names in pickers/menus.
+ * Returns "• " with agent color when showAgentColors is ON and agent has a configured color,
+ * or empty string when colors are off or agent has no color. */
+export function agentBulletPrefix(agentType: string | undefined): string {
+  const bullet = applyAgentColor("•", agentColorAnsi(agentType), () => "");
+  return bullet ? `${bullet} ` : "";
+}
+
+/** Wrap text with agent color when showAgentColors is ON and agent has a configured color.
+ * Returns plain text when colors are off, agent has no color, or agentType is undefined. */
+export function agentColoredText(text: string, agentType: string | undefined): string {
+  return applyAgentColor(text, agentColorAnsi(agentType), () => text);
+}
+
+/** Tool name to human-readable action for activity descriptions. */
+const TOOL_DISPLAY: Record<string, string> = {
+  read: "reading",
+  bash: "running command",
+  edit: "editing",
+  write: "writing",
+  grep: "searching",
+  rg: "searching",
+  find: "searching",
+};
+
+/** Most programs listed for a running bash call; the rest collapse into "+N". */
+const MAX_LISTED_PROGRAMS = 4;
+
+/**
+ * "sleep ×10, make, tsc +2" — one process per entry in, distinct names out (in first-seen order)
+ * with a ×count when more than one runs; the first MAX_LISTED_PROGRAMS names, then how many more names.
+ */
+export function formatPrograms(programs: readonly string[]): string {
+  const counts = new Map<string, number>();
+  for (const name of programs) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const entries = [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name));
+  const shown = entries.slice(0, MAX_LISTED_PROGRAMS).join(", ");
+  const hidden = entries.length - MAX_LISTED_PROGRAMS;
+  return hidden > 0 ? `${shown} +${hidden}` : shown;
+}
+
+/** What the widget knows about the `bash` calls behind a "running command" activity part. */
+export interface BashActivity {
+  /** Programs the call has started; absent when unknown, empty when nothing is spawned yet. */
+  programs?: readonly string[];
+  /** Age of the oldest running call (ms); hidden below a second so it doesn't flicker in. */
+  elapsedMs?: number;
+}
+
+export function describeActivity(activeTools: Map<string, string>, responseText?: string, bash?: BashActivity): string {
+  if (activeTools.size > 0) {
+    // Grouped by the translated label, so tools sharing one label ("searching") still count together.
+    // Each group remembers whether a `bash` call contributed to it, which is what decides where the
+    // sampled programs and the elapsed time go: a label alone cannot tell bash from another tool.
+    const groups = new Map<string, { count: number; bash: boolean }>();
+    for (const toolName of activeTools.values()) {
+      const action = TOOL_DISPLAY[toolName] ?? toolName;
+      const group = groups.get(action) ?? { count: 0, bash: false };
+      group.count += 1;
+      group.bash = group.bash || toolName === "bash";
+      groups.set(action, group);
     }
-    case "write": {
-      // write("/path/to/file", <N> chars) — path + content size
-      const path = typeof rawArgs.file_path === "string" ? rawArgs.file_path : "";
-      const content = rawArgs.content;
-      const size = typeof content === "string" ? content.length : 0;
-      return `(${JSON.stringify(path)}, ${size} chars)`;
-    }
-    case "edit": {
-      // edit("/path/to/file", <N> edits) — path + edit count
-      const path = typeof rawArgs.path === "string" ? rawArgs.path : "";
-      const edits = rawArgs.edits;
-      const editCount = Array.isArray(edits) ? edits.length : 0;
-      return `(${JSON.stringify(path)}, ${editCount} edits)`;
-    }
-    case "bash": {
-      // bash("command") — just the command, strip heredoc, truncate long
-      const cmd = typeof rawArgs.command === "string" ? rawArgs.command : "";
-      // Strip heredoc: truncate at << followed by delimiter
-      const heredocIdx = cmd.search(/<<\s*['"]?\w+['"]?/);
-      const cleanCmd = heredocIdx >= 0 ? cmd.slice(0, heredocIdx).trim() : cmd.trim();
-      // Truncate long commands
-      const display = cleanCmd.length > MAX_COMMAND_DISPLAY_LENGTH
-        ? cleanCmd.slice(0, MAX_COMMAND_DISPLAY_LENGTH) + "…" : cleanCmd;
-      return `(${JSON.stringify(display)})`;
-    }
-    case "grep":
-    case "rg": {
-      // grep("pattern", "/path") — pattern + path
-      const pattern = typeof rawArgs.pattern === "string" ? rawArgs.pattern : "";
-      const path = typeof rawArgs.path === "string" ? rawArgs.path : "";
-      return `(${JSON.stringify(pattern)}, ${JSON.stringify(path)})`;
-    }
-    default: {
-      // Default behavior for other tools: single-arg shorthand or JSON dump
-      const keys = Object.keys(rawArgs);
-      if (keys.length === 1) {
-        const val = rawArgs[keys[0]];
-        const display = typeof val === "string" && val.length > MAX_DEFAULT_STRING_DISPLAY_LENGTH
-          ? JSON.stringify(val.slice(0, MAX_DEFAULT_STRING_DISPLAY_LENGTH) + "...")
-          : JSON.stringify(val);
-        return `(${display})`;
+
+    // Elapsed time of the oldest running bash call; hidden below a second so it doesn't flicker in.
+    const elapsed = bash?.elapsedMs !== undefined && bash.elapsedMs >= 1000 ? ` (${formatMs(bash.elapsedMs)})` : "";
+    const programs = bash?.programs;
+    const parts: string[] = [];
+    for (const [action, group] of groups) {
+      if (group.bash) {
+        parts.push(
+          // The programs already say what is running; a count adds nothing.
+          programs && programs.length > 0
+            ? `running: ${formatPrograms(programs)}${elapsed}`
+            : group.count > 1
+              ? `running ${group.count} commands${elapsed}`
+              : `${action}${elapsed}`,
+        );
+      } else if (group.count > 1) {
+        parts.push(`${action} ${group.count} ${action === "searching" ? "patterns" : "files"}`);
+      } else {
+        parts.push(action);
       }
-      return ` ${JSON.stringify(rawArgs)}`;
+    }
+    return parts.join(", ") + "\u2026";
+  }
+
+  // No tools active — show first line of response text if available
+  if (responseText && responseText.trim().length > 0) {
+    const firstLine = responseText.trim().split("\n")[0] ?? "";
+    return firstLine;
+  }
+
+  return "thinking\u2026";
+}
+
+/** Apply foreground styling while restoring it after nested ANSI resets. */
+export function fgPreservingNestedStyles(theme: Theme, color: string, text: string): string {
+  const styledEmpty = theme.fg(color, "");
+  const styleStart = styledEmpty.replace(/\u001b\[(?:0|39)m/g, "");
+  return theme.fg(
+    color,
+    text.replace(/\u001b\[(?:0|39)m/g, (reset) => `${reset}${styleStart}`),
+  );
+}
+
+export function buildInvocationTags(invocation: AgentInvocation | undefined): string[] {
+  const tags: string[] = [];
+  if (!invocation) return [];
+  if (invocation.thinkingLevel) tags.push(`thinking: ${invocation.thinkingLevel}`);
+  if (invocation.runInBackground) tags.push("background");
+  if (invocation.maxTurns != null) tags.push(`max turns: ${invocation.maxTurns}`);
+  return tags;
+}
+
+/** Build the visible model/thinking parts (no parentheses) for widget display.
+ *
+ * Returns `[modelName, thinkingLevel]` (empty entries dropped), or `[]`
+ * when neither is visible or data is undefined. */
+export function buildModelThinkingParts(
+  modelName: string | undefined,
+  thinkingLevel: string | undefined,
+  visible?: StatsVisibility,
+): string[] {
+  const showModel = visible?.showModel !== false;
+  const showThinking = visible?.showThinking !== false;
+  const model = showModel ? modelName?.trim() : undefined;
+  const thinking = showThinking ? thinkingLevel?.trim() : undefined;
+  return [model, thinking].filter((p): p is string => p !== undefined && p.length > 0);
+}
+
+/** Build a parenthesized model/thinking tag for widget display.
+ *
+ * Returns `(modelName • thinkingLevel)`, one of them, or empty string
+ * when neither is visible or data is undefined. Never returns `()`. */
+export function buildModelThinkingTag(
+  modelName: string | undefined,
+  thinkingLevel: string | undefined,
+  visible?: StatsVisibility,
+): string {
+  const parts = buildModelThinkingParts(modelName, thinkingLevel, visible);
+  return parts.length > 0 ? `(${parts.join(" • ")})` : "";
+}
+
+/** Pick the model label based on display style, trimming whitespace. Returns undefined for empty. */
+export function resolveModelLabel(
+  style: "id" | "name",
+  labelName: string | undefined,
+  labelId: string | undefined,
+): string | undefined {
+  const label = style === "name" ? labelName : labelId;
+  return label?.trim() || undefined;
+}
+
+/** Resolve model label from an AgentRecord, preferring session model over invocation fallback. */
+export function resolveAgentModelLabel(a: AgentRecord, style: "id" | "name"): string | undefined {
+  const model = a.execution.session?.model;
+  if (model) return resolveModelLabel(style, model.name, model.id);
+  return a.display.invocation?.modelName?.trim() || undefined;
+}
+
+export function resolveAgentModelThinking(a: AgentRecord, style: "id" | "name"): { model?: string; thinking?: string } {
+  const model = resolveAgentModelLabel(a, style);
+  const thinking = a.execution.session?.thinkingLevel ?? a.display.invocation?.thinkingLevel;
+  return { model, thinking };
+}
+
+/** Build metadata line parts for an agent record.
+ * Model/thinking is included (bare format, no parentheses) only when
+ * modelThinkingPlacement is "metadata". With "header" placement it stays
+ * in the widget header line.
+ */
+export function buildMetadataLineParts(
+  a: AgentRecord,
+  modelDisplayStyle: "id" | "name",
+  statsVisibility?: StatsVisibility,
+  modelThinkingPlacement: ModelThinkingPlacement = "header",
+): string[] {
+  const parts: string[] = [];
+
+  if (modelThinkingPlacement === "metadata") {
+    const { model, thinking } = resolveAgentModelThinking(a, modelDisplayStyle);
+    const modelThinkingParts = buildModelThinkingParts(model, thinking, statsVisibility);
+    if (modelThinkingParts.length > 0) {
+      parts.push(modelThinkingParts.join(" • "));
     }
   }
+
+  if (a.display.worktreeLabel) parts.push(`@${a.display.worktreeLabel}`);
+
+  if (a.display.outputFile) parts.push(`tail -f ${a.display.outputFile}`);
+
+  return parts;
 }

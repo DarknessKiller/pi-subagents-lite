@@ -1,8 +1,8 @@
 /** Child-session footer formatting for the selected subagent screen. */
 
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { AgentRecord } from "../types.js";
-import type { Theme } from "./types.js";
+import type { AgentRecord } from "../types.ts";
+import type { Theme } from "./types.ts";
 
 type FooterUsage = {
   input: number;
@@ -35,9 +35,7 @@ function readCostTotal(cost: unknown): number {
   return 0;
 }
 
-function readEntryUsage(
-  session: NonNullable<AgentRecord["execution"]["session"]>,
-): FooterUsage | undefined {
+function readEntryUsage(session: NonNullable<AgentRecord["execution"]["session"]>): FooterUsage | undefined {
   try {
     const total: FooterUsage = {
       input: 0,
@@ -61,9 +59,7 @@ function readEntryUsage(
       };
     }>;
     for (const entry of entries) {
-      const usage = entry.type === "message" && entry.message?.role === "assistant"
-        ? entry.message.usage
-        : undefined;
+      const usage = entry.type === "message" && entry.message?.role === "assistant" ? entry.message.usage : undefined;
       if (!usage) continue;
       found = true;
       const input = usage.input ?? 0;
@@ -75,9 +71,7 @@ function readEntryUsage(
       total.cacheWrite += cacheWrite;
       total.cost += readCostTotal(usage.cost);
       const promptTokens = input + cacheRead + cacheWrite;
-      total.latestCacheHitRate = promptTokens > 0
-        ? (cacheRead / promptTokens) * 100
-        : undefined;
+      total.latestCacheHitRate = promptTokens > 0 ? (cacheRead / promptTokens) * 100 : undefined;
     }
     return found ? total : undefined;
   } catch {
@@ -150,16 +144,13 @@ function usesSubscription(record: AgentRecord): boolean {
   }
 }
 
-function contextDisplay(
-  context: ContextUsage,
-  autoCompact: boolean,
-  theme: Theme,
-): string {
+function contextDisplay(context: ContextUsage, autoCompact: boolean, theme: Theme): string {
   const auto = autoCompact ? " (auto)" : "";
   const percent = context.percent;
-  const text = percent === null
-    ? `?/${formatFooterTokens(context.contextWindow)}${auto}`
-    : `${percent.toFixed(1)}%/${formatFooterTokens(context.contextWindow)}${auto}`;
+  const text =
+    percent === null
+      ? `?/${formatFooterTokens(context.contextWindow)}${auto}`
+      : `${percent.toFixed(1)}%/${formatFooterTokens(context.contextWindow)}${auto}`;
   if (percent !== null && percent > 90) return theme.fg("error", text);
   if (percent !== null && percent > 70) return theme.fg("warning", text);
   return text;
@@ -195,9 +186,7 @@ export function renderAgentFooterStats(record: AgentRecord, theme: Theme, width:
   const model = session?.model;
   const modelName = model?.id ?? record.display.invocation?.modelName ?? "no-model";
   const thinkingLevel = session?.thinkingLevel ?? record.display.invocation?.thinkingLevel;
-  const showsThinking = model
-    ? model.reasoning === true
-    : record.display.invocation?.thinkingLevel !== undefined;
+  const showsThinking = model ? model.reasoning === true : record.display.invocation?.thinkingLevel !== undefined;
   const rightSide = showsThinking
     ? thinkingLevel === "off"
       ? `${modelName} • thinking off`
@@ -215,9 +204,8 @@ export function renderAgentFooterStats(record: AgentRecord, theme: Theme, width:
       statsLine = statsLeft;
     } else {
       const truncatedRight = truncateToWidth(rightSide, available, "");
-      statsLine = statsLeft
-        + " ".repeat(Math.max(0, width - statsLeftWidth - visibleWidth(truncatedRight)))
-        + truncatedRight;
+      statsLine =
+        statsLeft + " ".repeat(Math.max(0, width - statsLeftWidth - visibleWidth(truncatedRight))) + truncatedRight;
     }
   }
 

@@ -1,71 +1,79 @@
 # Lessons Learned
 
-## General
+> Keep only reusable lessons that measurably improve future work.
 
-### Worktrees
-- Clean up after merge: commit/discard untracked files first. Verify path exists before spawning reviewers.
-- Slice worktrees from feature branch HEAD, not main. Wave 2+ needs Wave 1 cleanup first.
-- Always verify worktree branch exists and is checked out before spawning builder.
+## Ingest
 
-### Testing
-- Always `bun run test` after merging to main; clean merge ≠ passing tests.
-- Acceptance tests match planned interface (plan.md), not guessed implementation.
-- Test public interfaces and behaviour, not implementation details or hardcoded data.
-- User manual testing result ("all works") → record and proceed, don't insist on automated loop.
-- When AC review returns NEEDS_REVISION on recently fixed code, re-review fresh.
+Append new `## <name> (<detail>) - YYYY-MM-DD` entries; triage may regroup them.
 
-### Delegation
-- Delegate immediately without pre-reading files — agent explores itself.
-- For simple tasks, propose 2-3 name/design alternatives upfront.
-- Wave-level arch review catches incomplete feature branches.
-- Parallel sub-agents writing design docs: mandate distinct output paths per agent.
-- Parallel slice execution (2+ slices) consistently saves time.
+## Evidence and tests
 
-### Verification
-- When merge agent reports success, verify the actual merge commit exists.
-- Don't assume — verify. Code review catches silent production bugs.
-- `ExtensionAPI` (pi) is rejecting calls to old ctx, add try-catch around sendMessage for defense-in-depth.
-- A trailing `?? N` fallback on optional config fields looks dead but is forced by `T | undefined` static type. Run typecheck before removing "redundant" fallbacks.
-- Never use `general-purpose` when workflow specifies a specialized agent type. Check workflow docs for exact `agent` values before spawning.
+- Reproduce the reported input and surface verbatim before scoping a fix; when a dependency's behaviour matters, read its implementation.
+- Test through the public seam that produces the user-visible result, and assert effects at their destination (raw wire data, drained queue, persisted transcript, painted frame), not an intermediate queue or returned value.
+- Pin behaviour, not copy, CSS, private methods, or fixture shape. Assert exact complete output when order or state matters.
+- A test must distinguish the relevant cases: include boundary and near-miss values, multiple items for plural claims, and inputs that make competing sources disagree. To prove a trigger, keep competing triggers inactive; to prove a transition, exercise both sides in the real event order.
+- Prove a guard by mutating or removing it and checking the expected test fails; green tests alone prove nothing. Proving a test redundant needs the same proof: delete it, mutate the rule it covered, check a surviving test fails. Deleting the last test for a rule can orphan the only fixture that called it.
+- When several tests replay the same event-producing input, assert the exact complete event sequence once, with every channel and payload present; keep separate tests only when they exercise distinct inputs or transitions.
+- Derive fixtures from production builders and platform behaviour. Handcraft only intentional edge shapes; keep mocks faithful to dependency edge cases.
+- Vendor another repository's fixture verbatim, keep it out of the formatter, substitute its placeholders explicitly and pin the shape at load, so a re-vendor fails loudly. Re-vendor by diffing the whole corpus against the named source commit, not only the field its note mentions, and prove byte-identity with `cmp`/hashes: a half-revendored corpus contradicts its own README.
+- An assertion whose expected text is read from the same fixture as the rendered text only bites where the client can alter it, so pin the whole rendered item (per-entry bound included), not an id or count.
+- A line a renderer builds from optional fields needs an arm per state it renders: a fixture with every field filled leaves the blank-field spelling and the line's own omission unpinned, and deleting the whole line stays green.
+- When changing a contract or presentation, grep all callers and committed pins, then update them in the same change.
+- Compare base and changed behaviour over the real input set before claiming a path is unchanged. Report mutation runs by their `FAIL` lines.
+- For timing tests, await meaningful milestones instead of polling or advancing clocks before work is scheduled. Restore fake timers in `afterEach`.
+- A suite's speed floor is the waits it takes on faith, not the code's speed: `vi.waitFor`'s 50ms default interval paces every poll, and a production pause a test merely observes (the client's `RECONNECT_DELAY_MS`) runs for real. Poll through one helper at a 1ms interval, and put a pause the code owns under the test's clock (`clockedLoopback` plus a driver that yields to the real socket before each clock step, because a virtual clock delivers no socket).
+- Measure per test with `--reporter=json`: one 1s test hides inside a fast file, and the same test costs 2x under parallel workers. A file's first test pays its worker's module load (the extension's whole import graph), so the slowest test of a file is often unrelated to what it asserts; compare per-test times across files before chasing one number.
+- Never report a timing from one run: background load moves a vitest number more than most optimisations do. Take three-plus runs alternating baseline and changed (`A B A B A B`) so drift hits both sides, quote the median or best, name what else was running, and build a baseline copy (`git archive <commit> | tar -x`, symlink `node_modules`) when the comparison commit is not the working tree.
+- `isolate: false` in `vite.config.ts` is a dead end here: workers share module state and 245-288 tests fail, a count that moves between runs. Its better wall time comes from ~9% of tests aborting early, so judge it by the failures, not the timing.
 
-## Task-Specific
+## Boundaries, data, and lifecycle
 
-### unify-menus-to-pi-style
-**Worked:** Proxy pattern (createDelegatingComponent) chains submenus cleanly. Shared submenu components (createModelSelectSubmenu, createNumericSubmenu, createConfirmSubmenu) earned keep with 2-3 uses each.
-**Failed:** Builder created Input submenus calling subDone() immediately, discarding Input before rendering. Tests masked this by calling captured mock handlers directly.
-**Next:** When submenu callbacks chain Components, verify returned Component is renderable, not immediately closed. Tests must interact through component tree, not captured mock references.
+- Validate the assembled value at the boundary that acts on it; preserve invalid, omitted, and explicitly declared values until that boundary decides.
+- Accept a response only on the status its contract names, and require every field a report reads from it: an optional field degrades into a rendered blank that looks like an answer. Where the counterpart answers absence for a value the request did not select, judge completeness against the request, not the body alone.
+- In layered config, invalid values must not collapse into absence and inherit a fallback. Enforce constraints at every entry point and warn only where the validating layer has evidence.
+- Put guards on the authoritative state transition, not correlated text, callbacks, or a write that can later be bypassed; derive context-dependent values at read time. Keep one effective guard per invariant and make it probeable: before adding another, check whether an existing one already owns it.
+- Sanitize untrusted text before terminal painting; for text that can carry a secret, redact before truncating, normalize the secret and the candidate text the same way, and inspect every output carrier.
+- Where published text can cross a redaction rule more than once, make the rule a fixpoint and keep the replacement marker out of the substitution's reach: the secret may be a substring of the marker, may start inside a span the scan skips, and an empty needle matches at every position, so the scan must advance on every step.
+- State a redaction residual as the measured class of secrets the published text can re-spell itself, enumerated exhaustively over a small alphabet, then check what forces that scope. If it is your own constant (a marker spelled in bytes the secret alphabet admits), exclude that class where the secret is admitted instead of shipping the scoped property as a ceiling. A prose absolute ("no key byte survives outside the marker") is what hid this gap, and a doc-comment claim about an untested arm is not a guarantee.
+- Never index object-literal maps with external keys; use `Object.hasOwn`, `Map`, or explicit comparisons.
+- Keep model-hidden data outside model-visible tool results and persisted transcript fields; `details` is persisted and is not private.
+- Claim ownership before the first asynchronous operation that can outlive the caller. Release it on every settlement and synchronous setup failure; do not treat read failures as authoritative terminal states.
+- Route all lifecycle triggers through one settlement path. Every end-of-connection trigger must resolve pending work, and cancellation tests should verify abort reaches the transport.
+- Register teardown-visible state, callback state included, before the first callback or `await` that can reach it.
+- A fire-and-forget promise still needs observable failure handling. Catch at event-listener boundaries and remove tracked work on either fulfillment or rejection.
 
-### fix-notify-session-tree-corruption
-**Worked:** Buffer-then-flush pattern — simplest fix for session tree corruption. No API changes.
-**Failed:** Initial review caught silent warning loss on runTurnLoop throw. Builder missed try/finally concern on first pass.
-**Next:** When deferring side effects, always consider error paths. try/finally guarantees flush.
+## UI, rendering, and caches
 
-### stream-thinking-to-output
-**Worked:** Single config knob (`outputThinkingBufferSize`). Buffer-then-flush with deduplication via `thinkingBlockInProgress` flag.
-**Failed:** Builder committed to main instead of worktree branch. Had to cherry-pick and reset main. Nudge notifications broke after git state corruption.
-**Next:** Verify worktree branch before spawning. If nudges stop working, restart harness rather than debugging live state.
+- Derive a hit target from the frame actually painted; unrendered rows have no target. Test real input handlers and the rendered result.
+- Treat each surface as its own contract. A sibling surface's test does not cover it; pin each state mapping where it is rendered.
+- Carry presentation choices and produced rows through the layout plan instead of reclassifying later. Let the produced rows determine whether a section paints and where spacing belongs.
+- Measure available width from the variable row's remaining space, using visible width rather than character count. Test wrapping and truncation at real render widths.
+- Preserve platform formatter dispatch, constants, separators, and generic fallbacks from the dependency's actual implementation. Mirror them in one shared path and test both wrapped and untruncated output.
+- Cache only stable work, at the grouping boundary that owns it: an overlay's `render()` runs per frame, so O(all text) work belongs behind a correctly keyed cache. Cache keys must cover everything painted; pin invalidation and measure expensive calls on an unchanged frame.
+- Identify which component owns row fill and colour before changing rendering. Pin theme roles, not escape bytes; padded rows need a recording theme rather than inline markers.
+- Keep list state tied to live item identity when rows can change. Submenus need rebuild callbacks; SettingsList supports toggles, submenus, separators, and static display, not multi-step dialogs.
+- A user-visible hint must use the resolved binding and disappear when unbound. Width fallback ladders must include a rung that renders nothing.
+- An overlay owns the whole terminal height: hold nothing back for the surface it covers, but still subtract its own chrome, because a frame taller than the terminal loses its last composited line. A shared geometry helper is not the promise, each consumer's own chrome count is, so pin the painted frame's height against the terminal at every consumer of the helper and below the height where content rows run out: a test that slices the frame by fixed offsets keeps passing when a restyle adds a chrome row and pushes the footer off screen. State a scroll fixture's terminal height in the fixture, so it does not encode a production height rule.
 
-### fix-settings-cursor-position
-**Next:** SettingsList supports toggles, submenus, section separators (via `__sep__` items), and static display. Does NOT support: multi-step dialogs, action buttons, or dynamic item sets. Never call ctx.ui.input/select/custom from within active SettingsList. Design submenu-Component layer before touching complex menus.
+## Pi and dependency contracts
 
-### migrate-more-menus-to-settingslist
-**Next:** Dispatcher menus → `ctx.ui.select` with `while(true)` loop. SettingsList only for cursor-persistence menus. SettingsList + async select submenus don't mix. Verify test names match what they test.
+- Import `Type`/`TSchema` from host-owned `typebox` and `Check` from `typebox/value`; do not bundle `@sinclair/typebox`.
+- Read the implementation behind dependency members, not just their declared type. Model fakes on real behaviour and verify important lifecycle contracts against a real session.
+- `AgentSession.dispose()` does not emit `session_shutdown`; pi settles the active turn before shutdown. Pin those events separately to prevent duplicate stop or dead-session publication.
+- `deliverAs: "steer"` only applies while the session is streaming, and lands in pi's Esc-clearable queue; while idle the same call starts nothing unless `triggerTurn: true`. For durable busy-session notifications use `sendCustomMessage` with `triggerTurn: false` and no `deliverAs` (pi appends it at the turn's end); test the saved entry and the next provider request with a real session.
+- `sendMessage` is fire-and-forget: say “submitted” unless delivery is acknowledged. Remove temporary `turn_end` handlers after use: pi only dispatches that boundary, and builds its context, while a handler is registered.
+- `appendSystemPrompt` precedes later project context, skills, and cwd sections. Put tool-specific guidance in the tool description/schema, not conditional prompt text.
+- `pi.registerTool` replaces by name and refreshes tools; it has no unregister operation. Tool toggles therefore require restart; pin registered names and schema changes.
+- Reuse host-owned helpers and dependency exports only when their built declarations publish them. Keep shared mocks aligned with the real module surface (`vi.importActual` plus targeted overrides).
+- In this project's tests, `pi.events` is a guarded facade; callbacks that wait on tracked promises must remove entries on both settlement outcomes.
+- Resolve resources through the host's resolver rather than a rescanned list of locations. The host carries package contributions, settings filters, and project trust, and a rescan silently drops all three; adopt the host's precedence for name collisions instead of keeping a local order.
+- Delete a mechanism's description with the mechanism. Model-facing text that enumerates removed locations sends the model to look where nothing lives, and no test catches stale prose.
+- A subagent's account of its own system prompt is not evidence. Read the assembled prompt (`session.systemPrompt`) or spawn a real session: a self-report once claimed a whole prompt section was absent while it was present.
+- Pi's `DefaultResourceLoader.reload()` runs `packageManager.resolve()` before `noSkills`, `additionalSkillPaths` and `skillsOverride` act on its output, and its `resolve()` installs missing sources while our `loadAllSkills` skips them. Measure resolution counts by wrapping `DefaultPackageManager.prototype.resolve` in a real spawn, and count the seam, not the call site you were told about.
+- Copy Pi's resource-discovery convention as `workflow-discovery.ts` does: project `.pi` is cwd-only, project `.agents` walks ancestors to the repository root, global `.pi` comes from `getAgentDir()` (deriving it from `HOME` silently ignores `PI_CODING_AGENT_DIR`), global `.agents` comes from home; first loaded wins a name collision.
 
-### Config & Refactoring Patterns
-- When adding config overrides respecting "explicit vs default", make source fields optional from the start. Type system enforces precedence, not runtime equality checks.
-- When adding new visibility/config alongside existing similar config, trace ALL existing mutation paths for the old config.
-- Check if any WIP branches might land before merge — gives builder context for conflict resolution.
-- Only extract mock factories with ≥1 consumer in the current slice. Speculative extraction is waste.
-- Diff old paths before merging to ensure all side effects are preserved.
-- Module-level singletons still require vi.mock(). Accept module singleton as sufficient if composition root goal is otherwise achieved.
+## Project configuration and workflow
 
-### pi-ai API
-- `deliverAs: "steer"` only queues while the parent agent is running. If the agent is idle when the message arrives, pi drops it silently.
-- `deliverAs: "followUp"` waits for the agent to finish, then delivers. Use this for notifications that must arrive regardless of agent state.
-- Check `ctx.isIdle()` at call time to pick the right delivery mode. Don't assume agent state from caller context.
-
-### Subagent session lifecycle
-- Subagents are built with `createAgentSession`, which runs its own `DefaultResourceLoader.reload()` and `session.bindExtensions()`. That re-executes EVERY extension factory and re-fires `session_start`/`session_shutdown` in the subagent's context, NOT just the parent's.
-- An extension that writes parent-owned state in its factory or `session_start` handler (module-level shell singletons like `pi`/`ctx`) will have that state clobbered by every subagent spawn. The last subagent to load wins, so later reads (e.g. a completion nudge firing via `setTimeout`) route to a dead/wrong session. Failures are silent because the misrouted `sendMessage` swallows internally and does not throw.
-- Fix: bracket the subagent entry point (`runAgent`) with a nesting-depth flag and make the factory + `session_start`/`session_shutdown` handlers a no-op while a subagent is in flight. Parent reload still refreshes the shell (flag is false outside `runAgent`). `dispose()` gates deferred work after `session_shutdown`.
-- `AgentSession.dispose()` does NOT emit `session_shutdown` (only the interactive runtime's `teardownCurrent` does). So subagent cleanup won't dispose parent state, but subagent `bindExtensions` WILL fire the parent's `session_start` handler.
+- New settings require a full plumbing audit: type, default, resolution/setter/sync, keys, internal defaults, clear/reset behaviour, docs, and tests for absent versus explicit values.
+- When adding a spawn entry point, route validation, trust checks, discovery, and warnings through the shared prelude. Accept `unknown` at shared ingress when callers are untrusted.
+- A `vi.mock` factory that hand-lists exports duplicates the module contract and silently misses an export a src path already calls, until a new test reaches that path. Spread the real module (`vi.importActual`) and override only the needed stubs; search old names on renames; where the guarantee is "resolved once", pin the call count.

@@ -1,25 +1,19 @@
 /**
  * shell.ts — Composition root shell.
  *
- * Per ADR 0004, the Shell is the single mutable container for all per-session
- * state. Created at session_start, disposed at session_shutdown. Handler
- * modules read from shell via the getter functions — no module-level mutable
- * globals.
- *
- * index.ts populates the shell at session_start; handler modules import
- * getManager() / getWidget() / etc.
+ * Per ADR 0004, the single mutable container for all per-session state,
+ * created at session_start, disposed at session_shutdown. Handler modules
+ * read via getter functions — no module-level mutable globals.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AgentManager } from "./agents/agent-manager.js";
-import type { AgentWidget } from "./ui/agent-widget.js";
-import type { AgentNavigator } from "./ui/agent-navigator.js";
-import type { SpawnCoordinator } from "./spawn/spawn-coordinator.js";
-import { ConfigStore } from "./config/config-store.js";
+import type { AgentManager } from "./agents/agent-manager.ts";
+import type { AgentWidget } from "./ui/agent-widget.ts";
+import type { AgentNavigator } from "./ui/agent-navigator.ts";
+import type { SpawnCoordinator } from "./spawn/spawn-coordinator.ts";
+import { ConfigStore } from "./config/config-store.ts";
 
-// ============================================================================
-// Shell type
-// ============================================================================
+// --- Shell type ---
 
 interface Shell {
   pi: ExtensionAPI;
@@ -31,9 +25,7 @@ interface Shell {
   coordinator: SpawnCoordinator | null;
 }
 
-// ============================================================================
-// Mutable module-level shell (populated by index.ts at session_start)
-// ============================================================================
+// --- Mutable module-level shell (populated by index.ts at session_start) ---
 
 const shell: Shell = {
   pi: null!,
@@ -45,48 +37,44 @@ const shell: Shell = {
   coordinator: null,
 };
 
-// ============================================================================
-// Getter functions (read current state at call time)
-// ============================================================================
+// --- Getter functions (read current state at call time) ---
 
-/** The PI extension API instance. Set at init time. */
+/** Set at init time. */
 export function getPiInstance(): ExtensionAPI {
   return shell.pi;
 }
 
-/** The current session context. Set at session_start. */
+/** Set at session_start. */
 export function getSessionCtx(): ExtensionContext {
   return shell.sessionCtx;
 }
 
-/** The current AgentManager, or null if not yet created. */
+/** Null until created at session_start. */
 export function getManager(): AgentManager | null {
   return shell.manager;
 }
 
-/** The current AgentWidget, or null if not yet created. */
+/** Null until created at session_start. */
 export function getWidget(): AgentWidget | null {
   return shell.widget;
 }
 
-/** The current keyboard-driven agent navigator, or null if not yet created. */
+/** The keyboard-driven agent navigator, or null if not yet created. */
 export function getNavigator(): AgentNavigator | null {
   return shell.navigator;
 }
 
-/** The ConfigStore (lives for the lifetime of the extension). */
+/** Lives for the lifetime of the extension. */
 export function getStore(): ConfigStore {
   return shell.store;
 }
 
-/** The current SpawnCoordinator, or null if not yet created. */
+/** Null until created at session_start. */
 export function getCoordinator(): SpawnCoordinator | null {
   return shell.coordinator;
 }
 
-// ============================================================================
-// Setter functions (called by index.ts to populate the shell)
-// ============================================================================
+// --- Setter functions (called by index.ts to populate the shell) ---
 
 export function setPiInstance(pi: ExtensionAPI): void {
   shell.pi = pi;
@@ -110,32 +98,4 @@ export function setNavigator(navigator: AgentNavigator | null): void {
 
 export function setCoordinator(c: SpawnCoordinator | null): void {
   shell.coordinator = c;
-}
-
-// ============================================================================
-// Subagent spawn context
-// ============================================================================
-
-/**
- * Nesting depth of in-flight subagent spawns.
- *
- * Subagents are created via runAgent(), which re-loads this extension fresh
- * (new runtime, new pi/ctx). Without protection those re-loads clobber the
- * parent-owned shell singletons below, so the nudge would later route to a
- * dead subagent session instead of the parent. The factory checks this flag
- * and stays inert while a subagent is spawning.
- */
-let subagentSpawnDepth = 0;
-
-export function enterSubagentSpawn(): void {
-  subagentSpawnDepth++;
-}
-
-export function exitSubagentSpawn(): void {
-  if (subagentSpawnDepth > 0) subagentSpawnDepth--;
-}
-
-/** True while a subagent is being spawned (factory/session_start run in subagent context). */
-export function isInsideSubagentSpawn(): boolean {
-  return subagentSpawnDepth > 0;
 }

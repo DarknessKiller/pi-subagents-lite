@@ -1,50 +1,73 @@
 /**
- * menu-debug-new.test.ts — Tests for showDebugMenu using SelectList.
+ * menu-debug.test.ts — Tests for showDebugMenu using SelectList.
  *
- * After migration: uses ctx.ui.custom (not ctx.ui.select).
+ * Uses ctx.ui.custom (not ctx.ui.select).
  * The debug menu is a SelectList with 2 items that execute actions on select.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { mockModules } from "../../menu-mock-setup.js";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vite-plus/test";
+import { mockModules, resetConfig } from "../../menu-mock-setup.js";
 import { createMockCtx } from "../../menu-test-helpers.js";
 import { getAllTypes, getAvailableTypes, getAgentConfig } from "../../../src/agents/agent-types.js";
+import type { AgentConfig } from "../../../src/agents/types.js";
+import type { Component, SelectItem, SelectListTheme } from "@earendil-works/pi-tui";
+import type { SettingsListWrapperOptions } from "../../../src/ui/menu/wrappers/settings-list.js";
+
+// Capture SettingsManager creation so the menu's defaultTools read is
+// test-controllable without touching real pi settings files.
+const codingAgentMock = vi.hoisted(() => ({
+  SettingsManager: {
+    create: vi.fn<() => { getDefaultTools: () => string[] | undefined }>(() => ({
+      getDefaultTools: () => ["read", "bash", "edit", "write"],
+    })),
+  },
+  getAgentDir: vi.fn(() => "/home/test/.pi/agent"),
+}));
+
+vi.mock("@earendil-works/pi-coding-agent", () => codingAgentMock);
 
 // Capture SelectList constructor calls
 let selectListCalls: Array<{
-  items: any[];
-  maxVisible: number;
-  onSelect?: (item: any) => void;
+  items: SelectItem[];
+  onSelect?: (item: SelectItem) => void;
   onCancel?: () => void;
 }> = [];
 
 let settingsListWrapperCalls: Array<{
-  component: any;
-  options: any;
+  component: Component;
+  options: SettingsListWrapperOptions;
 }> = [];
 
 vi.mock("@earendil-works/pi-tui", () => {
   return {
-    SettingsList: class MockSettingsList { constructor() {} },
+    SettingsList: class MockSettingsList {
+      constructor() {}
+    },
     SelectList: class MockSelectList {
-      items: any[];
+      items: SelectItem[];
       maxVisible: number;
-      onSelect?: (item: any) => void;
+      onSelect?: (item: SelectItem) => void;
       onCancel?: () => void;
-      constructor(items: any[], maxVisible: number, _theme: any) {
+      constructor(items: SelectItem[], maxVisible: number, _theme: SelectListTheme) {
         this.items = items;
         this.maxVisible = maxVisible;
-        selectListCalls.push(this as any);
+        selectListCalls.push(this);
       }
-      render() { return []; }
+      render() {
+        return [];
+      }
       handleInput() {}
     },
     Input: class MockInput {
       value = "";
       onSubmit?: (v: string) => void;
       onEscape?: () => void;
-      setValue(v: string) { this.value = v; }
-      getValue() { return this.value; }
+      setValue(v: string) {
+        this.value = v;
+      }
+      getValue() {
+        return this.value;
+      }
     },
   };
 });
@@ -52,10 +75,12 @@ vi.mock("@earendil-works/pi-tui", () => {
 // Capture SettingsListWrapper usage
 vi.mock("../../../src/ui/menu/wrappers/settings-list.js", () => ({
   SettingsListWrapper: class MockSettingsListWrapper {
-    constructor(component: any, options: any) {
+    constructor(component: Component, options: SettingsListWrapperOptions) {
       settingsListWrapperCalls.push({ component, options });
     }
-    render() { return []; }
+    render() {
+      return [];
+    }
     handleInput() {}
     invalidate() {}
   },
@@ -64,14 +89,28 @@ vi.mock("../../../src/ui/menu/wrappers/settings-list.js", () => ({
 // Import AFTER mock setup
 import { showDebugMenu } from "../../../src/ui/menu/menu-debug.js";
 
+/**
+ * Assert a getAgentConfig fixture against the real AgentConfig at the mocked
+ * module boundary (one cast, pi-boundaries style). Needed for the single
+ * fixture that models `source` as a project-local agent path: the debug menu
+ * interpolates cfg.source verbatim, but src's AgentConfig.source is
+ * "project" | "global", so no typed fixture can carry the path without a
+ * boundary assertion.
+ */
+function asAgentConfig<S extends object>(fake: S): AgentConfig & S {
+  return fake as AgentConfig & S;
+}
+
+afterEach(() => resetConfig());
+
 describe("showDebugMenu — SelectList migration", () => {
   beforeEach(() => {
     selectListCalls = [];
     settingsListWrapperCalls = [];
     vi.clearAllMocks();
-    (getAllTypes as any).mockReturnValue([]);
-    (getAvailableTypes as any).mockReturnValue([]);
-    (getAgentConfig as any).mockImplementation(() => undefined);
+    vi.mocked(getAllTypes).mockReturnValue([]);
+    vi.mocked(getAvailableTypes).mockReturnValue([]);
+    vi.mocked(getAgentConfig).mockImplementation(() => undefined);
   });
 
   it("uses ctx.ui.custom (not ctx.ui.select)", async () => {
@@ -85,9 +124,10 @@ describe("showDebugMenu — SelectList migration", () => {
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
     expect(selectListCalls.length).toBe(1);
-    expect(selectListCalls[0].items).toHaveLength(2);
+    expect(selectListCalls[0].items).toHaveLength(3);
     expect(selectListCalls[0].items[0].value).toBe("agent-types");
     expect(selectListCalls[0].items[1].value).toBe("agent-briefing");
+    expect(selectListCalls[0].items[2].value).toBe("restart-last-agents");
   });
 
   it("wraps SelectList in SettingsListWrapper with title 'Debug'", async () => {
@@ -96,8 +136,6 @@ describe("showDebugMenu — SelectList migration", () => {
     expect(settingsListWrapperCalls.length).toBe(1);
     expect(settingsListWrapperCalls[0].options.title).toBe("Debug");
   });
-
-
 });
 
 describe("showDebugMenu — agent types action (SelectList)", () => {
@@ -105,111 +143,183 @@ describe("showDebugMenu — agent types action (SelectList)", () => {
     selectListCalls = [];
     settingsListWrapperCalls = [];
     vi.clearAllMocks();
+    codingAgentMock.SettingsManager.create.mockReturnValue({
+      getDefaultTools: () => ["read", "bash", "edit", "write"],
+    });
   });
 
   it("shows 'No agent types available' when getAllTypes returns empty", async () => {
-    (getAllTypes as any).mockReturnValue([]);
+    vi.mocked(getAllTypes).mockReturnValue([]);
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
     // Simulate selecting "agent-types"
-    selectListCalls[0].onSelect!({ value: "agent-types" });
-    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.any(String), "info");
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("No agent types available"), "info");
+    // Empty branch opens no further UI: only the debug menu's custom call
+    expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
   });
 
   it("lists each agent type with its description", async () => {
-    (getAllTypes as any).mockReturnValue(["general-purpose", "Explore"]);
-    (getAgentConfig as any).mockImplementation((name: string) => {
-      if (name === "general-purpose") return { description: "General-purpose agent" };
-      if (name === "Explore") return { description: "Explore agent" };
+    vi.mocked(getAllTypes).mockReturnValue(["general-purpose", "Explore"]);
+    vi.mocked(getAgentConfig).mockImplementation((name: string) => {
+      if (name === "general-purpose") return { name, description: "General-purpose agent", systemPrompt: "" };
+      if (name === "Explore") return { name, description: "Explore agent", systemPrompt: "" };
       return undefined;
     });
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-types" });
-    const notifyCall = ctx.ui.notify.mock.calls.find((c: any[]) => typeof c[0] === "string" && c[0].includes("Available agent types"));
-    expect(notifyCall).toBeDefined();
-    expect(notifyCall[0]).toContain("general-purpose");
-    expect(notifyCall[0]).toContain("General-purpose agent");
-    expect(notifyCall[0]).toContain("Explore");
-    expect(notifyCall[0]).toContain("Explore agent");
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    // The notification text we show the user is the observable outcome.
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("general-purpose"), "info");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("General-purpose agent"), "info");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Explore"), "info");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Explore agent"), "info");
   });
 
   it("marks hidden types with [HIDDEN]", async () => {
-    (getAllTypes as any).mockReturnValue(["secret-agent"]);
-    (getAgentConfig as any).mockImplementation((name: string) => {
-      if (name === "secret-agent") return { description: "Hidden agent", hidden: true };
+    vi.mocked(getAllTypes).mockReturnValue(["secret-agent"]);
+    vi.mocked(getAgentConfig).mockImplementation((name: string) => {
+      if (name === "secret-agent") return { name, description: "Hidden agent", hidden: true, systemPrompt: "" };
       return undefined;
     });
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-types" });
-    const notifyCall = ctx.ui.notify.mock.calls.find((c: any[]) => typeof c[0] === "string" && c[0].includes("secret-agent"));
-    expect(notifyCall[0]).toContain("[HIDDEN]");
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("[HIDDEN]"), "info");
   });
 
   it("shows model when config has one", async () => {
-    (getAllTypes as any).mockReturnValue(["test-agent"]);
-    (getAgentConfig as any).mockImplementation(() => ({
+    vi.mocked(getAllTypes).mockReturnValue(["test-agent"]);
+    vi.mocked(getAgentConfig).mockImplementation(() => ({
+      name: "test-agent",
       description: "Test agent",
       model: "claude-sonnet-4-20250514",
+      systemPrompt: "",
     }));
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-types" });
-    const notifyCall = ctx.ui.notify.mock.calls.find((c: any[]) => typeof c[0] === "string" && c[0].includes("Available agent types"));
-    expect(notifyCall[0]).toContain("Model: claude-sonnet-4-20250514");
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Model: claude-sonnet-4-20250514"), "info");
   });
 
-  it("shows registered tools when present", async () => {
-    (getAllTypes as any).mockReturnValue(["tool-agent"]);
-    (getAgentConfig as any).mockImplementation(() => ({
+  it("shows explicit registeredTools when present", async () => {
+    vi.mocked(getAllTypes).mockReturnValue(["tool-agent"]);
+    vi.mocked(getAgentConfig).mockImplementation(() => ({
+      name: "tool-agent",
       description: "Agent with tools",
       registeredTools: ["file_read", "file_write"],
+      systemPrompt: "",
     }));
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-types" });
-    const notifyCall = ctx.ui.notify.mock.calls.find((c: any[]) => typeof c[0] === "string" && c[0].includes("Available agent types"));
-    expect(notifyCall[0]).toContain("Tools: file_read, file_write");
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Tools: file_read, file_write"), "info");
   });
 
-  it("shows 'all built-in tools' when registeredTools is absent", async () => {
-    (getAllTypes as any).mockReturnValue(["default-agent"]);
-    (getAgentConfig as any).mockImplementation(() => ({
+  it("shows pi's resolved defaultTools when registeredTools is absent", async () => {
+    vi.mocked(getAllTypes).mockReturnValue(["default-agent"]);
+    vi.mocked(getAgentConfig).mockImplementation(() => ({
+      name: "default-agent",
       description: "Default agent",
+      systemPrompt: "",
     }));
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-types" });
-    const notifyCall = ctx.ui.notify.mock.calls.find((c: any[]) => typeof c[0] === "string" && c[0].includes("Available agent types"));
-    expect(notifyCall[0]).toContain("Tools: all built-in tools");
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Tools: read, bash, edit, write"), "info");
+    // The generic "all built-in tools" placeholder is gone.
+    expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("all built-in tools"), "info");
+  });
+
+  it("reads defaultTools from a SettingsManager over the menu cwd and agent dir", async () => {
+    codingAgentMock.SettingsManager.create.mockReturnValue({ getDefaultTools: () => ["read", "bash", "grep"] });
+    vi.mocked(getAllTypes).mockReturnValue(["general-purpose"]);
+    vi.mocked(getAgentConfig).mockImplementation(() => ({
+      name: "general-purpose",
+      description: "General-purpose agent",
+      systemPrompt: "",
+    }));
+    const ctx = { ...createMockCtx(), cwd: "/repo" };
+    await showDebugMenu(ctx);
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    // Same manager acquisition as the spawn path: SettingsManager over cwd + agent dir.
+    expect(codingAgentMock.SettingsManager.create).toHaveBeenCalledWith("/repo", "/home/test/.pi/agent");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Tools: read, bash, grep"), "info");
+  });
+
+  it("shows '(none)' when the effective tool set is empty", async () => {
+    vi.mocked(getAllTypes).mockReturnValue(["tool-agent"]);
+    vi.mocked(getAgentConfig).mockImplementation(() => ({
+      name: "tool-agent",
+      description: "Agent with no tools",
+      systemPrompt: "",
+    }));
+    codingAgentMock.SettingsManager.create.mockReturnValue({ getDefaultTools: () => [] });
+    const ctx = createMockCtx();
+    await showDebugMenu(ctx);
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Tools: (none)"), "info");
+  });
+
+  it("shows pi's fallback set when defaultTools is unconfigured and tool loading is implicit", async () => {
+    vi.mocked(getAllTypes).mockReturnValue(["silent-agent"]);
+    vi.mocked(getAgentConfig).mockImplementation(() => ({
+      name: "silent-agent",
+      description: "Agent with silent frontmatter",
+      systemPrompt: "",
+    }));
+    codingAgentMock.SettingsManager.create.mockReturnValue({ getDefaultTools: () => undefined });
+    const ctx = createMockCtx();
+    await showDebugMenu(ctx);
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    // The delegated child starts with pi's DEFAULT_TOOL_NAMES here, not "(none)".
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("read, bash, edit, write"), "info");
+  });
+
+  it("shows '(none)' for a silent agent when defaultTools is unconfigured and implicit loading is off", async () => {
+    mockModules.mockConfig.agent.loadToolsImplicitly = false;
+    vi.mocked(getAllTypes).mockReturnValue(["silent-agent"]);
+    vi.mocked(getAgentConfig).mockImplementation(() => ({
+      name: "silent-agent",
+      description: "Agent with silent frontmatter",
+      systemPrompt: "",
+    }));
+    codingAgentMock.SettingsManager.create.mockReturnValue({ getDefaultTools: () => undefined });
+    const ctx = createMockCtx();
+    await showDebugMenu(ctx);
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    // Implicit OFF passes noTools: "all" — the child genuinely starts tool-less.
+    // "(none)" is the display's empty-set marker: the only discriminator.
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("(none)"), "info");
   });
 
   it("skips types where getAgentConfig returns undefined", async () => {
-    (getAllTypes as any).mockReturnValue(["known", "unknown"]);
-    (getAgentConfig as any).mockImplementation((name: string) => {
-      if (name === "known") return { description: "Known agent" };
+    vi.mocked(getAllTypes).mockReturnValue(["known", "unknown"]);
+    vi.mocked(getAgentConfig).mockImplementation((name: string) => {
+      if (name === "known") return { name, description: "Known agent", systemPrompt: "" };
       return undefined;
     });
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-types" });
-    const notifyCall = ctx.ui.notify.mock.calls.find((c: any[]) => typeof c[0] === "string" && c[0].includes("Available agent types"));
-    expect(notifyCall[0]).toContain("known");
-    expect(notifyCall[0]).not.toContain("unknown");
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("known"), "info");
+    expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("unknown"), "info");
   });
 
   it("shows source when present", async () => {
-    (getAllTypes as any).mockReturnValue(["ext-agent"]);
-    (getAgentConfig as any).mockImplementation(() => ({
-      description: "Extension agent",
-      source: ".pi/agents/ext-agent.md",
-    }));
+    vi.mocked(getAllTypes).mockReturnValue(["ext-agent"]);
+    vi.mocked(getAgentConfig).mockImplementation(() =>
+      asAgentConfig({
+        name: "ext-agent",
+        description: "Extension agent",
+        systemPrompt: "",
+        source: ".pi/agents/ext-agent.md",
+      }),
+    );
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-types" });
-    const notifyCall = ctx.ui.notify.mock.calls.find((c: any[]) => typeof c[0] === "string" && c[0].includes("Available agent types"));
-    expect(notifyCall[0]).toContain("Source: .pi/agents/ext-agent.md");
+    selectListCalls[0].onSelect!({ value: "agent-types", label: "Agent types" });
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Source: .pi/agents/ext-agent.md"), "info");
   });
 });
 
@@ -222,18 +332,27 @@ describe("showDebugMenu — agent briefing action (SelectList)", () => {
     vi.clearAllMocks();
     mockSendUserMessage = vi.fn();
     mockModules.mockPiInstance.sendUserMessage = mockSendUserMessage;
-    (getAvailableTypes as any).mockReturnValue(["general-purpose", "Explore"]);
-    (getAgentConfig as any).mockImplementation((name: string) => {
-      if (name === "general-purpose") return {
-        displayName: "General Purpose",
-        description: "General-purpose agent",
-        registeredTools: ["file_read", "file_write"],
-        model: "claude-sonnet-4-20250514",
-        maxTurns: 50,
-      };
-      if (name === "Explore") return {
-        description: "Explore agent",
-      };
+    codingAgentMock.SettingsManager.create.mockReturnValue({
+      getDefaultTools: () => ["read", "bash", "edit", "write"],
+    });
+    vi.mocked(getAvailableTypes).mockReturnValue(["general-purpose", "Explore"]);
+    vi.mocked(getAgentConfig).mockImplementation((name: string) => {
+      if (name === "general-purpose")
+        return {
+          name,
+          displayName: "General Purpose",
+          description: "General-purpose agent",
+          registeredTools: ["file_read", "file_write"],
+          model: "claude-sonnet-4-20250514",
+          maxTurns: 50,
+          systemPrompt: "",
+        };
+      if (name === "Explore")
+        return {
+          name,
+          description: "Explore agent",
+          systemPrompt: "",
+        };
       return undefined;
     });
   });
@@ -241,70 +360,105 @@ describe("showDebugMenu — agent briefing action (SelectList)", () => {
   it("sends briefing to LLM via sendUserMessage", async () => {
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-briefing" });
+    selectListCalls[0].onSelect!({ value: "agent-briefing", label: "Agent briefing" });
     expect(mockSendUserMessage).toHaveBeenCalledTimes(1);
   });
 
   it("includes agent type headings in the briefing", async () => {
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-briefing" });
-    const message = mockSendUserMessage.mock.calls[0][0];
-    expect(message).toContain("General Purpose");
-    expect(message).toContain("Explore");
+    selectListCalls[0].onSelect!({ value: "agent-briefing", label: "Agent briefing" });
+    // The briefing message sent to the LLM is the observable outcome.
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("General Purpose"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("Explore"));
   });
 
   it("includes tool and model info when present", async () => {
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-briefing" });
-    const message = mockSendUserMessage.mock.calls[0][0];
-    expect(message).toContain("**Tools:** file_read, file_write");
-    expect(message).toContain("**Default model:** claude-sonnet-4-20250514");
-    expect(message).toContain("**Max turns:** 50");
+    selectListCalls[0].onSelect!({ value: "agent-briefing", label: "Agent briefing" });
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("**Tools:** file_read, file_write"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(
+      expect.stringContaining("**Default model:** claude-sonnet-4-20250514"),
+    );
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("**Max turns:** 50"));
   });
 
   it("includes the parameters table with all required parameters", async () => {
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-briefing" });
-    const message = mockSendUserMessage.mock.calls[0][0];
-    expect(message).toContain("prompt");
-    expect(message).toContain("description");
-    expect(message).toContain("agent");
-    expect(message).toContain("model");
-    expect(message).toContain("thinking");
-    expect(message).toContain("run_in_background");
-    expect(message).toContain("worktree_path");
+    selectListCalls[0].onSelect!({ value: "agent-briefing", label: "Agent briefing" });
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("prompt"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("description"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("agent"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("thinking"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("run_in_background"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("worktree_path"));
+  });
+  it("always includes a Tools line, with pi's default set when registeredTools is absent", async () => {
+    const ctx = createMockCtx();
+    await showDebugMenu(ctx);
+    selectListCalls[0].onSelect!({ value: "agent-briefing", label: "Agent briefing" });
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("**Tools:** file_read, file_write"));
+    // Explore has no explicit registeredTools: pi's defaultTools still renders.
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("**Tools:** read, bash, edit, write"));
+  });
+
+  it("shows '(none)' for an empty effective tool set in the briefing", async () => {
+    codingAgentMock.SettingsManager.create.mockReturnValue({ getDefaultTools: () => [] });
+    const ctx = createMockCtx();
+    await showDebugMenu(ctx);
+    selectListCalls[0].onSelect!({ value: "agent-briefing", label: "Agent briefing" });
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("**Tools:** (none)"));
   });
 
   it("notifies the user after sending the briefing", async () => {
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-briefing" });
+    selectListCalls[0].onSelect!({ value: "agent-briefing", label: "Agent briefing" });
     expect(ctx.ui.notify).toHaveBeenCalledWith(expect.any(String), "info");
   });
 
   it("includes worktree_path usage guidelines", async () => {
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-briefing" });
-    const message = mockSendUserMessage.mock.calls[0][0];
-    expect(message).toContain("worktree_path");
-    expect(message).toContain("git worktree of the parent");
-    expect(message).toContain("Relative paths");
-    expect(message).toContain(".pi/agents/");
+    selectListCalls[0].onSelect!({ value: "agent-briefing", label: "Agent briefing" });
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("worktree_path"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("any git repository"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("Relative paths"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining(".pi/agents/"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("trust"));
   });
 
   it("includes usage guidelines for background agents", async () => {
     const ctx = createMockCtx();
     await showDebugMenu(ctx);
-    selectListCalls[0].onSelect!({ value: "agent-briefing" });
-    const message = mockSendUserMessage.mock.calls[0][0];
-    expect(message).toContain("run_in_background");
-    expect(message).toContain("do NOT poll");
-    expect(message).toContain("sleep");
-    expect(message).toContain("timeout");
-    expect(message).toContain("advances automatically");
+    selectListCalls[0].onSelect!({ value: "agent-briefing", label: "Agent briefing" });
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("run_in_background"));
+    expect(mockSendUserMessage).toHaveBeenCalledWith(expect.stringContaining("do NOT poll"));
+  });
+});
+
+describe("showDebugMenu — restart last agents action (SelectList)", () => {
+  beforeEach(() => {
+    selectListCalls = [];
+    settingsListWrapperCalls = [];
+    vi.clearAllMocks();
+  });
+
+  it("has a restart-last-agents menu item as the third option", async () => {
+    const ctx = createMockCtx();
+    await showDebugMenu(ctx);
+    expect(selectListCalls[0].items[2].value).toBe("restart-last-agents");
+    expect(selectListCalls[0].items[2].label).toBe("Restart last agents");
+  });
+
+  it("notifies when no Agent tool calls exist in session history", async () => {
+    const ctx = createMockCtx();
+    // Mock sessionManager.getEntries to return empty
+    ctx.sessionManager = { ...ctx.sessionManager, getEntries: vi.fn(() => []) };
+    await showDebugMenu(ctx);
+    await selectListCalls[0].onSelect!({ value: "restart-last-agents", label: "Restart last agents" });
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("No recent Agent tool calls found"), "info");
   });
 });

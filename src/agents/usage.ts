@@ -11,14 +11,13 @@ export type LifetimeUsage = { input: number; output: number; cacheWrite: number;
 
 /**
  * A single per-turn usage event as emitted upstream. Adds `cacheRead`, which
- * LifetimeUsage omits from totals (see issue #38). Used to estimate input
- * deltas for providers like vLLM that don't report cache hits.
+ * LifetimeUsage omits from totals (see issue #38).
  */
 export type AgentUsage = LifetimeUsage & { cacheRead: number };
 
-/** Sum of lifetime usage components (including cost), or 0 if undefined. */
+/** Sum of input + output token counts, or 0 if undefined. */
 export function getLifetimeTotal(u?: LifetimeUsage): number {
-  return u ? u.input + u.output + u.cacheWrite + u.cost : 0;
+  return u ? u.input + u.output : 0;
 }
 
 /** Add a usage delta into a target accumulator (mutates target). */
@@ -29,12 +28,20 @@ export function addUsage(into: LifetimeUsage, delta: LifetimeUsage): void {
   into.cost += delta.cost;
 }
 
+/** Minimal shape we read from upstream context usage. */
+interface ContextUsageLike {
+  percent: number | null;
+}
+
 /** Minimal shape we read from upstream `getSessionStats()`. */
-type SessionStatsLike = {
+interface SessionStatsLike {
   tokens: { input: number; output: number; cacheWrite: number };
-  contextUsage?: { percent: number | null };
-};
-export type SessionLike = { getSessionStats(): SessionStatsLike };
+  contextUsage?: ContextUsageLike;
+}
+export interface SessionLike {
+  getSessionStats(): SessionStatsLike;
+  getContextUsage?(): ContextUsageLike | undefined;
+}
 
 /** Format a token count compactly: "12.3k", "1.2M", or raw number. When compact is true, thousands round to whole numbers. */
 export function formatTokens(count: number, compact = false): string {
@@ -51,9 +58,14 @@ export function formatCost(cost: number): string {
 /**
  * Context-window utilization (0–100), or null when unavailable
  * (no model contextWindow, or post-compaction before the next response).
+ * A transcript source with no session behind it answers neither reading, so it gets null.
  */
-export function getSessionContextPercent(session: SessionLike | undefined): number | null {
+export function getSessionContextPercent(session: Partial<SessionLike> | undefined): number | null {
   if (!session) return null;
-  try { return session.getSessionStats().contextUsage?.percent ?? null; }
-  catch { return null; }
+  try {
+    if (session.getContextUsage) return session.getContextUsage()?.percent ?? null;
+    return session.getSessionStats?.().contextUsage?.percent ?? null;
+  } catch {
+    return null;
+  }
 }

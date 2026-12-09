@@ -1,17 +1,54 @@
 /**
  * menus.test.ts — Tests for the dispatcher (showAgentsMainMenu, showSettingsMenu).
  *
- * After migration: uses SelectList via ctx.ui.custom (not ctx.ui.select).
+ * Uses SelectList via ctx.ui.custom (not ctx.ui.select).
  * Each iteration creates a fresh SelectList; submenu closes it before opening.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { mockModules } from "../../menu-mock-setup.js";
-import { createMockCtx } from "../../menu-test-helpers.js";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vite-plus/test";
+import { mockModules, resetConfig } from "../../menu-mock-setup.js";
+import { createMockCtx, type ComponentFactory } from "../../menu-test-helpers.js";
 import { getAgentConfig } from "../../../src/agents/agent-types.js";
+import type { SelectItem, SettingItem, SettingsListTheme, SelectListTheme } from "@earendil-works/pi-tui";
+
+// Capture SelectList constructor calls from pi-tui
+let selectListCalls: Array<{
+  items: SelectItem[];
+  onSelect?: (item: SelectItem) => void;
+  onCancel?: () => void;
+}> = [];
+
+vi.mock("@earendil-works/pi-tui", () => ({
+  SettingsList: class MockSettingsList {
+    items: SettingItem[];
+    constructor(
+      items: SettingItem[],
+      _maxVisible: number,
+      _theme: SettingsListTheme,
+      _onChange: (id: string, newValue: string) => void,
+      _onCancel: () => void,
+    ) {
+      this.items = items;
+    }
+  },
+  SelectList: class MockSelectList {
+    items: SelectItem[];
+    maxVisible: number;
+    onSelect?: (item: SelectItem) => void;
+    onCancel?: () => void;
+    constructor(items: SelectItem[], maxVisible: number, _theme: SelectListTheme) {
+      this.items = items;
+      this.maxVisible = maxVisible;
+      selectListCalls.push(this);
+    }
+  },
+  Input: class MockInput {},
+}));
 
 // Import
 import { showAgentsMainMenu, showSettingsMenu } from "../../../src/ui/menu/menus.js";
+
+afterEach(() => resetConfig());
 
 function resetAgentState(): void {
   mockModules.mockConfig.agent = { default: null, forceBackground: false };
@@ -22,6 +59,7 @@ function resetAgentState(): void {
 describe("showAgentsMainMenu — SelectList dispatcher", () => {
   beforeEach(() => {
     resetAgentState();
+    selectListCalls = [];
     vi.clearAllMocks();
   });
 
@@ -32,42 +70,30 @@ describe("showAgentsMainMenu — SelectList dispatcher", () => {
     expect(ctx.ui.select).not.toHaveBeenCalled();
   });
 
-  it("shows Spawn agent, Settings, and Debug without Running agents", async () => {
+  it("shows expected main menu items", async () => {
     const ctx = createMockCtx();
-    let rendered = "";
-    ctx.ui.custom.mockImplementation(async (factory: any) => {
-      const component = factory(
-        { terminal: { rows: 40, columns: 120 } },
-        {
-          fg: (_color: string, text: string) => text,
-          bold: (text: string) => text,
-        },
-        null,
-        () => {},
-      );
-      rendered = component.render(120).join("\n");
-      return undefined;
-    });
-
     await showAgentsMainMenu(ctx, ["anthropic/claude-sonnet-4-20250514"]);
-
-    expect(rendered).toContain("Spawn agent");
-    expect(rendered).toContain("Settings");
-    expect(rendered).toContain("Debug");
-    expect(rendered).not.toContain("Running agents");
+    expect(selectListCalls.length).toBe(1);
+    const values = selectListCalls[0].items.map((i) => i.value);
+    expect(values).not.toContain("running");
+    expect(values).toContain("spawn");
+    expect(values).toContain("settings");
+    expect(values).toContain("debug");
   });
 
   it("Escape closes the menu", async () => {
     const ctx = createMockCtx();
     // custom returns undefined = escape
     await showAgentsMainMenu(ctx, ["anthropic/claude-sonnet-4-20250514"]);
-    expect(ctx.ui.custom).toHaveBeenCalled();
+    // undefined terminates the loop: no re-invocation after the first menu
+    expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
   });
 });
 
 describe("showSettingsMenu — SelectList dispatcher", () => {
   beforeEach(() => {
     resetAgentState();
+    selectListCalls = [];
     vi.clearAllMocks();
   });
 
@@ -81,33 +107,74 @@ describe("showSettingsMenu — SelectList dispatcher", () => {
   it("Escape closes the menu", async () => {
     const ctx = createMockCtx();
     await showSettingsMenu(ctx, ["anthropic/claude-sonnet-4-20250514"]);
-    expect(ctx.ui.custom).toHaveBeenCalled();
+    // undefined terminates the loop: no re-invocation after the first menu
+    expect(ctx.ui.custom).toHaveBeenCalledTimes(1);
   });
 });
 
 describe("main menu — submenu navigation", () => {
   beforeEach(() => {
     resetAgentState();
+    selectListCalls = [];
     vi.clearAllMocks();
-    (getAgentConfig as any).mockImplementation((name: string) => {
-      if (name === "Explore") return { name: "Explore", description: "Explore agent", extensions: false, skills: false, systemPrompt: "" };
-      if (name === "general-purpose") return { name: "general-purpose", description: "General-purpose agent", extensions: false, skills: false, systemPrompt: "" };
+    vi.mocked(getAgentConfig).mockImplementation((name: string) => {
+      if (name === "Explore")
+        return { name: "Explore", description: "Explore agent", extensions: false, skills: false, systemPrompt: "" };
+      if (name === "general-purpose")
+        return {
+          name: "general-purpose",
+          description: "General-purpose agent",
+          extensions: false,
+          skills: false,
+          systemPrompt: "",
+        };
       return undefined;
     });
   });
 
   it("debug submenu is accessible from main menu", async () => {
-    const ctx = createMockCtx();
-    // First custom call: main menu, returns 'debug'
-    // Second custom call: debug menu (via showDebugMenu), returns undefined
-    // Third custom call: back to main menu, returns undefined
     let customCallCount = 0;
-    ctx.ui.custom.mockImplementation(async () => {
-      customCallCount++;
-      if (customCallCount === 1) return "debug"; // main menu → select debug
-      return undefined; // debug menu and main menu escape
+    const ctx = createMockCtx([], [], [], {
+      ui: {
+        custom: vi.fn(async (factory: ComponentFactory) => {
+          customCallCount++;
+          // Build the menu component so its SelectList is captured
+          factory(
+            { terminal: { rows: 40 } },
+            { fg: (_c: string, t: string) => t, bold: (t: string) => t },
+            null,
+            () => {},
+          );
+          if (customCallCount === 1) return "debug"; // main menu → select debug
+          return undefined; // debug menu and main menu escape
+        }),
+      },
     });
     await showAgentsMainMenu(ctx, ["anthropic/claude-sonnet-4-20250514"]);
-    expect(ctx.ui.custom).toHaveBeenCalled();
+    // Dispatch ran (2nd call = debug menu) and the loop re-invoked after it (3rd call)
+    expect(ctx.ui.custom).toHaveBeenCalledTimes(3);
+    // The debug dispatch rendered the debug SelectList with its two items
+    const debugItems = selectListCalls[1].items.map((i) => i.value);
+    expect(debugItems).toEqual(["agent-types", "agent-briefing", "restart-last-agents"]);
+  });
+});
+
+describe("showSettingsMenu — item labels", () => {
+  beforeEach(() => {
+    resetAgentState();
+    selectListCalls = [];
+    vi.clearAllMocks();
+  });
+
+  it("shows expected settings menu items", async () => {
+    const ctx = createMockCtx();
+    await showSettingsMenu(ctx, ["anthropic/claude-sonnet-4-20250514"]);
+    expect(selectListCalls.length).toBe(1);
+    const values = selectListCalls[0].items.map((i) => i.value);
+    expect(values).toContain("model");
+    expect(values).toContain("concurrency");
+    expect(values).toContain("spawnoptions");
+    expect(values).toContain("systemprompt");
+    expect(values).toContain("widget");
   });
 });

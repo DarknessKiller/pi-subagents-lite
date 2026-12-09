@@ -1,25 +1,21 @@
 /**
  * utils.ts — Security helpers and general utilities.
  *
- * Security helpers (isUnsafeName, isSymlink, safeReadFile) protect against
- * path traversal and symlink attacks in agent/skill name resolution.
+ * isUnsafeName, isSymlink, and safeReadFile protect against path traversal
+ * and symlink attacks in agent/skill name resolution.
  */
 
 import { lstatSync, readFileSync } from "node:fs";
 import type { Model } from "@earendil-works/pi-ai";
-import type { ThinkingLevel } from "./types.js";
+import type { ThinkingChoice, ThinkingLevel } from "./types.ts";
+import { PARENT_THINKING_CHOICE } from "./models/thinking-resolution.ts";
 
-/**
- * Returns true if a name contains characters not allowed in agent/skill names.
- * Uses a whitelist: only alphanumeric, hyphens, underscores, and dots (no leading dot).
- */
+/** True if the name has characters outside the whitelist (alphanumeric, hyphen, underscore, dot — no leading dot). */
 export function isUnsafeName(name: string): boolean {
   return !name || name.length > 128 || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name);
 }
 
-/**
- * Returns true if the given path is a symlink (defense against symlink attacks).
- */
+/** True if the path is a symlink (defense against symlink attacks). */
 export function isSymlink(filePath: string): boolean {
   try {
     return lstatSync(filePath).isSymbolicLink();
@@ -28,10 +24,7 @@ export function isSymlink(filePath: string): boolean {
   }
 }
 
-/**
- * Safely read a file, rejecting symlinks.
- * Returns undefined if the file doesn't exist, is a symlink, or can't be read.
- */
+/** Read a file, rejecting symlinks; undefined if missing, a symlink, or unreadable. */
 export function safeReadFile(filePath: string): string | undefined {
   try {
     if (isSymlink(filePath)) return undefined;
@@ -41,37 +34,41 @@ export function safeReadFile(filePath: string): string | undefined {
   }
 }
 
-/** Common thinking levels shown in menus. Free-form values are also accepted at runtime. */
-export const VALID_THINKING_LEVELS: readonly string[] = [
-  "off", "minimal", "low", "medium", "high", "xhigh", "max",
+/** The concrete Thinking levels. `parent` is a value of its own kind, never a clampable level. */
+export const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
 ] as const;
 
-/**
- * Normalize a raw thinking value.
- * Accepts any non-empty string (not restricted to VALID_THINKING_LEVELS),
- * so provider-specific levels can pass through.
- */
-export function parseThinkingLevel(raw: string | undefined): ThinkingLevel | undefined {
+/** Validate and narrow a raw string to a thinking value; undefined if invalid. */
+export function parseThinkingChoice(raw: string | undefined): ThinkingChoice | undefined {
   if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
+  const accepted: readonly string[] = [...VALID_THINKING_LEVELS, PARENT_THINKING_CHOICE];
+  return accepted.includes(raw) ? (raw as ThinkingChoice) : undefined;
 }
 
-/**
- * Safely extract a human-readable error message from an unknown exception.
- */
+/** Collapse newlines/CRs into spaces so a message renders on one line (line-based TUI output breaks on raw CR/LF). */
+export function toSingleLine(msg: string): string {
+  return msg.replace(/[\r\n]+/g, " ").trim();
+}
+
 export function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return toSingleLine(err instanceof Error ? err.message : String(err));
 }
 
-/**
- * Parse a "provider/model-id" string into { provider, modelId }.
- * Returns null if the format is invalid (no slash or empty provider).
- */
-export function parseModelKey(modelStr: string): { provider: string; modelId: string } | null {
-  const slashIdx = modelStr.indexOf("/");
+/** Parse "provider/model-id" into { provider, modelId }; null if invalid (no slash or empty provider). */
+export function parseModelKey(value: unknown): { provider: string; modelId: string } | null {
+  // Backstop: config values flow from JSON, so a mistyped value can reach
+  // here at runtime. Never throw on non-strings; report unparseable instead.
+  if (typeof value !== "string") return null;
+  const slashIdx = value.indexOf("/");
   if (slashIdx <= 0) return null;
-  return { provider: modelStr.slice(0, slashIdx), modelId: modelStr.slice(slashIdx + 1) };
+  return { provider: value.slice(0, slashIdx), modelId: value.slice(slashIdx + 1) };
 }
 
 /** Minimal registry surface used for model lookup. */
@@ -84,19 +81,14 @@ export interface ModelLookupRegistry {
 /**
  * Parse a model tool argument that may embed thinking as `model:thinking`.
  *
- * Supported forms:
- *   - "grok-4.5"
- *   - "cpa-responses/grok-4.5"
- *   - "grok-4.5:low"
- *   - "cpa-responses/grok-4.5:low"
- *   - "grok-4.5:custom-level"  (free-form thinking, not restricted to known levels)
- *
- * When a `:` is present and both sides are non-empty, the suffix after the
- * last `:` is always treated as thinking (no allowlist check).
+ * Supported forms: "grok-4.5", "cpa-responses/grok-4.5", "grok-4.5:low",
+ * "cpa-responses/grok-4.5:low". The suffix after the last `:` counts as
+ * thinking only when it is a valid thinking value; otherwise the whole
+ * string is the model ref.
  */
 export function parseModelSpec(raw: string | undefined): {
   modelRef: string | undefined;
-  thinkingFromModel?: ThinkingLevel;
+  thinkingFromModel?: ThinkingChoice;
 } {
   if (raw === undefined) return { modelRef: undefined };
   const trimmed = raw.trim();
@@ -105,7 +97,7 @@ export function parseModelSpec(raw: string | undefined): {
   const colonIdx = trimmed.lastIndexOf(":");
   if (colonIdx > 0) {
     const modelRef = trimmed.slice(0, colonIdx).trim();
-    const thinkingFromModel = parseThinkingLevel(trimmed.slice(colonIdx + 1));
+    const thinkingFromModel = parseThinkingChoice(trimmed.slice(colonIdx + 1).trim());
     if (modelRef && thinkingFromModel !== undefined) {
       return { modelRef, thinkingFromModel };
     }
@@ -159,22 +151,90 @@ export function unknownModelError(modelRef: string): string {
 }
 
 /**
- * Find a model in the registry by "provider/model-id" or bare model id.
- * Returns the found model, or the fallback if not found / empty input.
- *
- * Prefer resolveExactModel() for explicit LLM-provided model args (no silent fallback).
+ * Find a model by "provider/model-id" or bare model id; fallback if
+ * unparseable or not in registry. Prefer resolveExactModel() for explicit
+ * LLM-provided model args (no silent fallback).
  */
 export function findModelInRegistry(
-  modelStr: string | undefined,
+  value: unknown,
   registry: ModelLookupRegistry,
   fallback: Model<any> | undefined,
 ): Model<any> | undefined {
-  if (!modelStr) return fallback;
-
-  const trimmed = modelStr.trim();
-  if (!trimmed) return fallback;
-
-  return resolveExactModel(trimmed, registry, fallback?.provider) ?? fallback;
+  if (typeof value !== "string" || !value.trim()) return fallback;
+  return resolveExactModel(value, registry, fallback?.provider) ?? fallback;
 }
 /** Timeout for git commands (ms). Shared by agent-runner and worktree-validator. */
 export const GIT_EXEC_TIMEOUT_MS = 5000;
+
+const MAX_COMMAND_DISPLAY_LENGTH = 350;
+
+const MAX_DEFAULT_STRING_DISPLAY_LENGTH = 350;
+
+/** Cut s to max chars, appending the ellipsis character (U+2026) when truncated. */
+export function truncateWithEllipsis(s: string, max: number): string {
+  return s.length > max ? s.slice(0, max) + "…" : s;
+}
+
+/**
+ * Summarize tool arguments for log-friendly display. Heavy tools (read,
+ * write, edit, bash, grep, rg) get compact summaries; others default to JSON.
+ * Transcript logs only: the conversation viewer has its own pi-style call row,
+ * see ui/pi-call-line.ts `formatCallLine`.
+ * Long bash commands and string arguments are cut with "…" unless `full` is set.
+ */
+export function summarizeToolArgs(
+  name: string,
+  rawArgs: Record<string, unknown> | undefined,
+  { full = false }: { full?: boolean } = {},
+): string {
+  if (!rawArgs || typeof rawArgs !== "object" || Object.keys(rawArgs).length === 0) return "";
+
+  switch (name) {
+    case "read": {
+      // read("/path/to/file") — just the path
+      const path = typeof rawArgs.path === "string" ? rawArgs.path : "";
+      return `(${JSON.stringify(path)})`;
+    }
+    case "write": {
+      // write("/path/to/file", <N> chars) — path + content size
+      const path = typeof rawArgs.path === "string" ? rawArgs.path : "";
+      const content = rawArgs.content;
+      const size = typeof content === "string" ? content.length : 0;
+      return `(${JSON.stringify(path)}, ${size} chars)`;
+    }
+    case "edit": {
+      // edit("/path/to/file", <N> edits) — path + edit count
+      const path = typeof rawArgs.path === "string" ? rawArgs.path : "";
+      const edits = rawArgs.edits;
+      const editCount = Array.isArray(edits) ? edits.length : 0;
+      return `(${JSON.stringify(path)}, ${editCount} edits)`;
+    }
+    case "bash": {
+      // bash("command") — just the command, strip heredoc, truncate long
+      const cmd = typeof rawArgs.command === "string" ? rawArgs.command : "";
+      // Strip heredoc: truncate at << followed by delimiter
+      const heredocIdx = cmd.search(/<<\s*['"]?\w+['"]?/);
+      const cleanCmd = heredocIdx >= 0 ? cmd.slice(0, heredocIdx).trim() : cmd.trim();
+      const display = full ? cleanCmd : truncateWithEllipsis(cleanCmd, MAX_COMMAND_DISPLAY_LENGTH);
+      return `(${JSON.stringify(display)})`;
+    }
+    case "grep":
+    case "rg": {
+      // grep("pattern", "/path") — pattern + path
+      const pattern = typeof rawArgs.pattern === "string" ? rawArgs.pattern : "";
+      const path = typeof rawArgs.path === "string" ? rawArgs.path : "";
+      return `(${JSON.stringify(pattern)}, ${JSON.stringify(path)})`;
+    }
+    default: {
+      // Default behavior for other tools: single-arg shorthand or JSON dump
+      const keys = Object.keys(rawArgs);
+      if (keys.length === 1) {
+        const val = rawArgs[keys[0]];
+        const display =
+          typeof val === "string" && !full ? truncateWithEllipsis(val, MAX_DEFAULT_STRING_DISPLAY_LENGTH) : val;
+        return `(${JSON.stringify(display)})`;
+      }
+      return ` ${JSON.stringify(rawArgs)}`;
+    }
+  }
+}

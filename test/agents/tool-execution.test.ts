@@ -1,20 +1,19 @@
 /**
- * worktree-tool-execution.test.ts — Acceptance tests for worktree_path
+ * tool-execution.test.ts — Acceptance tests for worktree_path
  * validation in the Agent tool execution flow.
- *
- * Verifies:
- *   - Valid worktree_path: validator is called, spawn uses resolved path as cwd
- *   - Invalid worktree_path: validator error returned to LLM, no spawn
- *   - Omitted worktree_path: no validator call, spawn uses parent cwd
- *   - Error details from validator are surfaced to the LLM
  *
  * Tests the integration boundary between executeAgentTool and the validator.
  * Mocks the validator module and the spawn flow; tests observable behavior
  * (tool result content) not internal call order.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fakeCtx } from "../fixtures.ts";
+import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
+import { fakeCtx, makeResolvablePromise, makeAgentRecord } from "../fixtures.js";
+import { asExtensionContext } from "../pi-boundaries.js";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { SpawnIntent } from "../../src/spawn/spawn-coordinator.js";
+import type { AgentLifecycle, AgentRecord } from "../../src/types.js";
+import type { TypeResolution } from "../../src/agents/agent-types.js";
 
 /* ------------------------------------------------------------------ */
 /*  Mock setup                                                        */
@@ -26,13 +25,17 @@ const {
   mockSpawn,
   mockGetRecord,
   mockDiscoverNewAgents,
-  mockGetActiveScopedModelKeys,
+  mockResolveSubagentTrust,
+  mockResolveType,
+  mockStoreState,
 } = vi.hoisted(() => ({
   mockValidateWorktreePath: vi.fn(),
   mockSpawn: vi.fn().mockReturnValue("agent-id-123"),
   mockGetRecord: vi.fn(),
   mockDiscoverNewAgents: vi.fn(),
-  mockGetActiveScopedModelKeys: vi.fn(() => null),
+  mockResolveSubagentTrust: vi.fn(),
+  mockResolveType: vi.fn<(type: string) => TypeResolution>((type) => ({ kind: "resolved", key: type })),
+  mockStoreState: { forceBackground: false },
 }));
 
 vi.mock("../../src/spawn/worktree-validator.js", () => ({
@@ -44,39 +47,38 @@ vi.mock("../../src/spawn/worktree-validator.js", () => ({
   }),
 }));
 
+vi.mock("../../src/spawn/project-trust.js", () => ({
+  resolveSubagentTrust: mockResolveSubagentTrust,
+  createSubagentTrustDeps: vi.fn(),
+  untrustedProjectWarning: (p: string) => `Target project at ${p} is not trusted`,
+}));
+
 vi.mock("../../src/agents/agent-types.js", () => ({
-  resolveType: vi.fn((type: string) => type),
+  resolveType: mockResolveType,
+  resolveTypeOrDiscover: vi.fn(async (type: string, worktreeDir?: string) => {
+    let resolution = mockResolveType(type);
+    if (resolution.kind === "not-found") {
+      await mockDiscoverNewAgents(worktreeDir);
+      resolution = mockResolveType(type);
+    }
+    return resolution;
+  }),
   getAgentConfig: vi.fn(() => ({ maxTurns: 25, thinkingLevel: undefined })),
   discoverNewAgents: mockDiscoverNewAgents,
 }));
 
-vi.mock("../../src/models/model-precedence.js", () => ({
-  resolveModel: vi.fn(() => undefined),
-}));
-
-vi.mock("../../src/models/model-scope.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../src/models/model-scope.js")>();
-  return {
-    ...actual,
-    // Default: no active scope so existing spawn tests stay unrestricted.
-    getActiveScopedModelKeys: mockGetActiveScopedModelKeys,
-  };
-});
-
 vi.mock("../../src/utils.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../src/utils.js")>();
-  return {
-    ...actual,
-    // Keep real parseThinkingLevel / parseModelKey / findModelInRegistry for param tests.
-  };
+  return { ...actual };
 });
 
 vi.mock("../../src/shell.js", () => ({
+  getNavigator: () => null,
   getStore: () => ({
     get agent() {
-      return { graceTurns: 5, forceBackground: false };
+      return { graceTurns: 5, forceBackground: mockStoreState.forceBackground };
     },
-    modelFor(type: string, parentModelId: string, agentConfig?: any) {
+    modelFor(type: string, parentModelId: string, agentConfig?: { model?: string }) {
       // Simplified model resolution for testing
       if (agentConfig?.model) return agentConfig.model;
       return parentModelId;
@@ -94,16 +96,11 @@ vi.mock("../../src/shell.js", () => ({
   getWidget: () => ({
     ensureTimer: vi.fn(),
     update: vi.fn(),
-    markFinished: vi.fn(),
   }),
   getCoordinator: () => ({
-    spawn: vi.fn(async (_pi: any, _ctx: any, intent: any) => {
+    spawn: vi.fn(async (pi: ExtensionAPI, ctx: ExtensionContext, intent: SpawnIntent) => {
       // Delegate to the mocked manager.spawn
-      const manager = {
-        spawn: mockSpawn,
-        getRecord: mockGetRecord,
-      };
-      const id = mockSpawn(_pi, _ctx, intent.type, intent.prompt, {
+      const id = mockSpawn(pi, ctx, intent.type, intent.prompt, {
         description: intent.description,
         model: intent.model,
         maxTurns: intent.maxTurns,
@@ -112,13 +109,15 @@ vi.mock("../../src/shell.js", () => ({
         graceTurns: intent.graceTurns,
         worktreePath: intent.worktreePath,
         worktreeLabel: intent.worktreeLabel,
+        projectTrusted: intent.projectTrusted,
         isBackground: intent.runInBackground,
+        signal: intent.signal,
       });
       const record = mockGetRecord(id);
       if (!intent.runInBackground && record?.execution?.promise) {
         await record.execution.promise;
       }
-      return { agentId: id, record };
+      return { agentId: id, record, isBackground: intent.runInBackground };
     }),
     isBackground: vi.fn(() => false),
     scheduleNudge: vi.fn(),
@@ -135,7 +134,7 @@ vi.mock("../../src/agents/usage.js", () => ({
 
 // Import after mocks are in place
 import { executeAgentTool } from "../../src/agents/tool-execution.js";
-import * as agentTypes from "../../src/agents/agent-types.js";
+import { formatResultContent } from "../../src/record-result.js";
 
 /* ------------------------------------------------------------------ */
 /*  Factories                                                         */
@@ -155,11 +154,12 @@ function makeParams(overrides: Record<string, unknown> = {}): Record<string, unk
 /* ------------------------------------------------------------------ */
 
 describe("executeAgentTool — worktree_path validation", () => {
-  let ctx: any;
+  let ctx: ExtensionContext;
 
   beforeEach(() => {
     vi.clearAllMocks();
     ctx = fakeCtx();
+    mockResolveSubagentTrust.mockReturnValue(true);
     mockGetRecord.mockReturnValue({
       id: "agent-id-123",
       display: { type: "general-purpose", description: "Test agent" },
@@ -198,43 +198,32 @@ describe("executeAgentTool — worktree_path validation", () => {
       error: "Path '/etc' is not inside a git repository",
     });
 
-    const result = await executeAgentTool(
-      "tc-2",
-      makeParams({ worktree_path: "/etc" }),
-      undefined,
-      undefined,
-      ctx,
-    );
-
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("not inside a git repository");
-    // Should NOT have spawned
+    await expect(
+      executeAgentTool("tc-2", makeParams({ worktree_path: "/etc" }), undefined, undefined, ctx),
+    ).rejects.toThrow("not inside a git repository");
     expect(mockSpawn).not.toHaveBeenCalled();
   });
   it("flushes validator warnings via ctx.ui.notify on validation failure", async () => {
     // Mock validateWorktreePath to invoke the onWarning callback before returning failure
     mockValidateWorktreePath.mockImplementation((_pi, _path, _cwd, onWarning) => {
       onWarning?.("git rev-parse --git-common-dir failed in /etc: EACCES permission denied");
-      return Promise.resolve({ ok: false, error: "worktree_path validation failed: git rev-parse failed: EACCES permission denied" });
+      return Promise.resolve({
+        ok: false,
+        error: "worktree_path validation failed: git rev-parse failed: EACCES permission denied",
+      });
     });
 
-    ctx.ui = { notify: vi.fn() };
-    const result = await executeAgentTool(
-      "tc-warn",
-      makeParams({ worktree_path: "/etc" }),
-      undefined,
-      undefined,
-      ctx,
-    );
+    ctx = asExtensionContext({ ...fakeCtx(), ui: { notify: vi.fn() } });
+    await expect(
+      executeAgentTool("tc-warn", makeParams({ worktree_path: "/etc" }), undefined, undefined, ctx),
+    ).rejects.toThrow("worktree_path validation failed");
 
-    expect(result.isError).toBe(true);
     expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
     expect(ctx.ui.notify).toHaveBeenCalledWith(
       "[pi-subagents-lite] git rev-parse --git-common-dir failed in /etc: EACCES permission denied",
       "warning",
     );
   });
-
 
   it("does not call the validator when worktree_path is omitted", async () => {
     await executeAgentTool("tc-3", makeParams(), undefined, undefined, ctx);
@@ -243,7 +232,7 @@ describe("executeAgentTool — worktree_path validation", () => {
     expect(mockSpawn).toHaveBeenCalled();
   });
 
-  it("uses the resolved worktree path as cwd when validation succeeds", async () => {
+  it("passes the resolved worktree path into spawn options", async () => {
     mockValidateWorktreePath.mockResolvedValue({
       ok: true,
       resolvedPath: "/wt/feature",
@@ -253,10 +242,7 @@ describe("executeAgentTool — worktree_path validation", () => {
 
     await executeAgentTool("tc-4", makeParams({ worktree_path: "/wt/feature" }), undefined, undefined, ctx);
 
-    // Verify spawn was called and worktree path was set on the record
     expect(mockSpawn).toHaveBeenCalledTimes(1);
-    // worktreePath is set on the record's display AFTER spawn, not in spawn options
-    // Verify spawn received the worktree path via options
     const spawnCall = mockSpawn.mock.calls[0];
     const spawnOptions = spawnCall[4]; // options is 5th arg (pi, ctx, type, prompt, options)
     expect(spawnOptions.worktreePath).toBe("/wt/feature");
@@ -267,24 +253,15 @@ describe("executeAgentTool — worktree_path validation", () => {
       { error: "Path does not exist", match: "does not exist" },
       { error: "Path is not a directory", match: "not a directory" },
       { error: "Path is not inside a git repository", match: "not inside a git" },
-      { error: "Path is inside a git repository that is not the parent's", match: "not the parent" },
-      { error: "Parent itself is not in a git repository", match: "Parent" },
     ];
 
     for (const { error, match } of rejectionReasons) {
       vi.clearAllMocks();
       mockValidateWorktreePath.mockResolvedValue({ ok: false, error });
 
-      const result = await executeAgentTool(
-        "tc-err",
-        makeParams({ worktree_path: "/some/path" }),
-        undefined,
-        undefined,
-        ctx,
-      );
-
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain(match);
+      await expect(
+        executeAgentTool("tc-err", makeParams({ worktree_path: "/some/path" }), undefined, undefined, ctx),
+      ).rejects.toThrow(match);
     }
   });
 
@@ -325,25 +302,19 @@ describe("executeAgentTool — worktree_path validation", () => {
   it("does not crash the parent when validator throws unexpectedly", async () => {
     mockValidateWorktreePath.mockRejectedValue(new Error("Unexpected filesystem error"));
 
-    const result = await executeAgentTool(
-      "tc-crash",
-      makeParams({ worktree_path: "/wt/feature" }),
-      undefined,
-      undefined,
-      ctx,
-    );
-
-    // Should return an error result, not throw
-    expect(result.isError).toBe(true);
+    await expect(
+      executeAgentTool("tc-crash", makeParams({ worktree_path: "/wt/feature" }), undefined, undefined, ctx),
+    ).rejects.toThrow("Unexpected filesystem error");
   });
 });
 
 describe("executeAgentTool — worktree_path with background spawn", () => {
-  let ctx: any;
+  let ctx: ExtensionContext;
 
   beforeEach(() => {
     vi.clearAllMocks();
     ctx = fakeCtx();
+    mockResolveSubagentTrust.mockReturnValue(true);
     mockGetRecord.mockReturnValue({
       id: "agent-id-bg",
       display: { type: "general-purpose", description: "Test agent", worktreeLabel: "feature" },
@@ -377,31 +348,69 @@ describe("executeAgentTool — worktree_path with background spawn", () => {
     expect(result.content[0].text).toContain("running");
   });
 
+  it("returns the launch metadata in a background result", async () => {
+    mockGetRecord.mockReturnValue({
+      id: "agent-id-bg",
+      display: {
+        type: "general-purpose",
+        description: "Test agent",
+        invocation: { modelName: "claude-sonnet-4-5", thinkingLevel: "high" },
+      },
+      lifecycle: { status: "running", startedAt: Date.now() },
+      execution: {},
+      stats: {
+        lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+        toolUses: 0,
+        compactionCount: 0,
+      },
+    });
+
+    const result = await executeAgentTool(
+      "tc-bg-model",
+      makeParams({ run_in_background: true }),
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(result.details).toMatchObject({
+      agentId: "agent-id-123",
+      status: "running",
+      modelName: "claude-sonnet-4-5",
+      modelId: "claude-sonnet-4-5",
+      thinkingLevel: "high",
+    });
+  });
   it("returns error for invalid worktree_path in background spawn", async () => {
     mockValidateWorktreePath.mockResolvedValue({
       ok: false,
       error: "Path does not exist",
     });
 
-    const result = await executeAgentTool(
-      "tc-bg-err",
-      makeParams({ worktree_path: "/nonexistent", run_in_background: true }),
-      undefined,
-      undefined,
-      ctx,
-    );
-
-    expect(result.isError).toBe(true);
+    await expect(
+      executeAgentTool(
+        "tc-bg-err",
+        makeParams({ worktree_path: "/nonexistent", run_in_background: true }),
+        undefined,
+        undefined,
+        ctx,
+      ),
+    ).rejects.toThrow("Path does not exist");
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 });
 
 describe("executeAgentTool — worktree_path discovery integration", () => {
-  let ctx: any;
+  let ctx: ExtensionContext;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // mockReset clears once-queues leaked by earlier tests in this describe;
+    // re-establish the base identity implementation.
+    mockResolveType.mockReset();
+    mockResolveType.mockImplementation((t: string) => ({ kind: "resolved", key: t }));
     ctx = fakeCtx();
+    mockResolveSubagentTrust.mockReturnValue(true);
     mockGetRecord.mockReturnValue({
       id: "agent-id-disc",
       result: "Agent completed successfully",
@@ -425,10 +434,9 @@ describe("executeAgentTool — worktree_path discovery integration", () => {
       label: "feature",
     });
 
-    // First resolveType call returns undefined (type not known)
-    const resolveTypeSpy = vi.spyOn(agentTypes, "resolveType");
-    resolveTypeSpy.mockReturnValueOnce(undefined); // first call — not found
-    resolveTypeSpy.mockReturnValueOnce("feature-reviewer"); // after discovery — found
+    // First resolveType call returns not-found (type not known)
+    mockResolveType.mockReturnValueOnce({ kind: "not-found" }); // first call — not found
+    mockResolveType.mockReturnValueOnce({ kind: "resolved", key: "feature-reviewer" }); // after discovery — found
 
     await executeAgentTool(
       "tc-disc",
@@ -438,210 +446,484 @@ describe("executeAgentTool — worktree_path discovery integration", () => {
       ctx,
     );
 
-    // Should have called discoverNewAgents with the worktree's .pi/agents dir
     expect(mockDiscoverNewAgents).toHaveBeenCalledTimes(1);
     expect(mockDiscoverNewAgents).toHaveBeenCalledWith("/wt/feature/.pi/agents");
   });
 
   it("calls discoverNewAgents without worktree dir when type is not known and worktree_path omitted", async () => {
-    // First resolveType call returns undefined (type not known)
-    const resolveTypeSpy = vi.spyOn(agentTypes, "resolveType");
-    resolveTypeSpy.mockReturnValueOnce(undefined); // first call — not found
-    resolveTypeSpy.mockReturnValueOnce("feature-reviewer"); // after discovery — found
+    // First resolveType call returns not-found (type not known)
+    mockResolveType.mockReturnValueOnce({ kind: "not-found" }); // first call — not found
+    mockResolveType.mockReturnValueOnce({ kind: "resolved", key: "feature-reviewer" }); // after discovery — found
 
-    await executeAgentTool(
-      "tc-disc-no-wt",
-      makeParams({ agent: "feature-reviewer" }),
-      undefined,
-      undefined,
-      ctx,
-    );
+    await executeAgentTool("tc-disc-no-wt", makeParams({ agent: "feature-reviewer" }), undefined, undefined, ctx);
 
-    // Should have called discoverNewAgents WITHOUT a worktree dir
     expect(mockDiscoverNewAgents).toHaveBeenCalledTimes(1);
     expect(mockDiscoverNewAgents).toHaveBeenCalledWith(undefined);
   });
 });
 
-describe("executeAgentTool — thinking param", () => {
-  let ctx: any;
+describe("executeAgentTool — case-insensitive type resolution", () => {
+  let ctx: ExtensionContext;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockResolveType.mockReset();
+    mockResolveType.mockImplementation((t: string) => ({ kind: "resolved", key: t }));
+    ctx = fakeCtx();
+    mockResolveSubagentTrust.mockReturnValue(true);
+    mockGetRecord.mockReturnValue({
+      id: "agent-id-ci",
+      result: "Agent completed successfully",
+      display: { type: "Explore", description: "Test agent" },
+      lifecycle: { status: "completed", startedAt: Date.now() - 1000, completedAt: Date.now() },
+      execution: { promise: Promise.resolve("Agent completed successfully") },
+      stats: {
+        lifetimeUsage: { input: 100, output: 50, cacheWrite: 0, cost: 0.01 },
+        toolUses: 3,
+        turnCount: 2,
+        compactionCount: 0,
+      },
+    });
+  });
+
+  it("spawns with the canonical registered name for a case-insensitive match", async () => {
+    mockResolveType.mockReturnValueOnce({ kind: "resolved", key: "Explore" });
+
+    const result = await executeAgentTool("tc-ci", makeParams({ agent: "EXPLORE" }), undefined, undefined, ctx);
+
+    expect(result.isError).toBeUndefined();
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+    expect(mockSpawn.mock.calls[0][2]).toBe("Explore");
+  });
+
+  it("returns an error naming both candidates for an ambiguous type and spawns nothing", async () => {
+    mockResolveType.mockReturnValueOnce({ kind: "ambiguous", candidates: ["Explore", "explore"] });
+
+    await expect(
+      executeAgentTool("tc-amb", makeParams({ agent: "EXPLORE" }), undefined, undefined, ctx),
+    ).rejects.toThrow(/Ambiguous agent type: EXPLORE.*Explore.*explore/s);
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it("does not trigger a filesystem re-scan when the initial resolution is ambiguous", async () => {
+    mockResolveType.mockReturnValueOnce({ kind: "ambiguous", candidates: ["Explore", "explore"] });
+
+    await expect(
+      executeAgentTool("tc-amb-2", makeParams({ agent: "EXPLORE" }), undefined, undefined, ctx),
+    ).rejects.toThrow("Ambiguous agent type");
+    expect(mockDiscoverNewAgents).not.toHaveBeenCalled();
+  });
+
+  it("resolves case-insensitively against agents discovered from the worktree", async () => {
+    mockValidateWorktreePath.mockResolvedValue({
+      ok: true,
+      resolvedPath: "/wt/feature",
+      worktreeRoot: "/wt/feature",
+      label: "feature",
+    });
+    // Not known before discovery, then a worktree agent matches case-insensitively
+    mockResolveType.mockReturnValueOnce({ kind: "not-found" });
+    mockResolveType.mockReturnValueOnce({ kind: "resolved", key: "Wt-Agent" });
+
+    await executeAgentTool(
+      "tc-wt-ci",
+      makeParams({ agent: "wt-agent", worktree_path: "/wt/feature" }),
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(mockDiscoverNewAgents).toHaveBeenCalledWith("/wt/feature/.pi/agents");
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+    expect(mockSpawn.mock.calls[0][2]).toBe("Wt-Agent");
+  });
+
+  it("returns the existing unknown-type error for unresolvable types", async () => {
+    mockResolveType.mockReturnValueOnce({ kind: "not-found" });
+    mockResolveType.mockReturnValueOnce({ kind: "not-found" });
+    mockDiscoverNewAgents.mockResolvedValue(0);
+
+    await expect(
+      executeAgentTool("tc-unknown", makeParams({ agent: "nope" }), undefined, undefined, ctx),
+    ).rejects.toThrow("Unknown agent type: nope");
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+});
+describe("executeAgentTool — cross-repo trust gate", () => {
+  let ctx: ExtensionContext;
 
   beforeEach(() => {
     vi.clearAllMocks();
     ctx = fakeCtx();
+    ctx = asExtensionContext({ ...fakeCtx(), ui: { notify: vi.fn() } });
+    mockResolveSubagentTrust.mockReturnValue(true);
     mockGetRecord.mockReturnValue({
-      id: "agent-id-123",
+      id: "agent-id-trust",
+      result: "done",
       display: { type: "general-purpose", description: "Test agent" },
-      lifecycle: { status: "running", startedAt: Date.now() },
+      lifecycle: { status: "completed", startedAt: Date.now() - 1000, completedAt: Date.now() },
       execution: { promise: Promise.resolve("done") },
-      stats: { toolUses: 0, turnCount: 1, lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 }, compactionCount: 0 },
+      stats: {
+        lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+        toolUses: 0,
+        compactionCount: 0,
+      },
     });
   });
 
-  it("forwards explicit thinking=low to spawn", async () => {
-    await executeAgentTool(
-      "tc-think",
-      makeParams({ thinking: "low" }),
-      undefined,
-      undefined,
-      ctx,
+  function crossRepoValidation(sameRepo: boolean) {
+    mockValidateWorktreePath.mockResolvedValue({
+      ok: true,
+      resolvedPath: "/repo-b",
+      worktreeRoot: "/repo-b",
+      label: "repo-b",
+      sameRepo,
+    });
+  }
+
+  it("passes the validator's sameRepo flag to the trust resolver", async () => {
+    crossRepoValidation(false);
+    await executeAgentTool("tc-tr-1", makeParams({ worktree_path: "/repo-b" }), undefined, undefined, ctx);
+
+    expect(mockResolveSubagentTrust).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetPath: "/repo-b",
+        sameRepo: false,
+      }),
     );
+  });
+
+  it("spawns with projectTrusted=false and warns for an untrusted cross-repo target", async () => {
+    crossRepoValidation(false);
+    mockResolveSubagentTrust.mockReturnValue(false);
+    // Force the on-demand discovery path so the .pi/agents skip is observable
+    mockResolveType.mockReturnValueOnce({ kind: "not-found" });
+    mockResolveType.mockReturnValueOnce({ kind: "resolved", key: "general-purpose" });
+
+    await executeAgentTool("tc-tr-2", makeParams({ worktree_path: "/repo-b" }), undefined, undefined, ctx);
 
     expect(mockSpawn).toHaveBeenCalledTimes(1);
     const spawnOptions = mockSpawn.mock.calls[0][4];
-    expect(spawnOptions.thinkingLevel).toBe("low");
+    expect(spawnOptions.projectTrusted).toBe(false);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("not trusted"), "warning");
+    // Target .pi/agents discovery is skipped for untrusted targets
+    expect(mockDiscoverNewAgents).toHaveBeenCalledWith(undefined);
   });
 
-  it("forwards free-form thinking values not in the known list", async () => {
-    await executeAgentTool(
-      "tc-think-custom",
-      makeParams({ thinking: "super-high" }),
-      undefined,
-      undefined,
-      ctx,
-    );
+  it("does not warn and spawns trusted for a trusted cross-repo target", async () => {
+    crossRepoValidation(false);
+    mockResolveSubagentTrust.mockReturnValue(true);
+    mockResolveType.mockReturnValueOnce({ kind: "not-found" });
+    mockResolveType.mockReturnValueOnce({ kind: "resolved", key: "general-purpose" });
+
+    await executeAgentTool("tc-tr-3", makeParams({ worktree_path: "/repo-b" }), undefined, undefined, ctx);
+
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+    const spawnOptions = mockSpawn.mock.calls[0][4];
+    expect(spawnOptions.projectTrusted).toBe(true);
+    expect(mockDiscoverNewAgents).toHaveBeenCalledWith("/repo-b/.pi/agents");
+  });
+
+  it("passes sameRepo: true and spawns with projectTrusted: true when the resolver returns true", async () => {
+    crossRepoValidation(true);
+    await executeAgentTool("tc-tr-4", makeParams({ worktree_path: "/wt/feature" }), undefined, undefined, ctx);
+
+    expect(mockResolveSubagentTrust).toHaveBeenCalledWith(expect.objectContaining({ sameRepo: true }));
+    const spawnOptions = mockSpawn.mock.calls[0][4];
+    expect(spawnOptions.projectTrusted).toBe(true);
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+  });
+
+  it("spawns trusted for a cross-repo target when the trust resolver returns true (no warning)", async () => {
+    crossRepoValidation(false);
+    mockResolveSubagentTrust.mockReturnValue(true);
+
+    await executeAgentTool("tc-tr-5", makeParams({ worktree_path: "/repo-b" }), undefined, undefined, ctx);
 
     const spawnOptions = mockSpawn.mock.calls[0][4];
-    expect(spawnOptions.thinkingLevel).toBe("super-high");
+    expect(spawnOptions.projectTrusted).toBe(true);
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
   });
 });
 
-describe("executeAgentTool — model param", () => {
-  let ctx: any;
+describe("executeAgentTool — foreground error result", () => {
+  let ctx: ExtensionContext;
 
   beforeEach(() => {
     vi.clearAllMocks();
     ctx = fakeCtx();
-    ctx.model = { provider: "test", id: "parent-model" };
-    ctx.modelRegistry = {
-      find: vi.fn((provider: string, modelId: string) => {
-        if (provider === "cpa-responses" && modelId === "grok-4.5") {
-          return { provider, id: modelId };
-        }
-        return undefined;
-      }),
-      getAvailable: vi.fn(() => [
-        { provider: "cpa-responses", id: "grok-4.5" },
-        { provider: "test", id: "parent-model" },
-      ]),
-    };
+  });
+
+  it("throws an error containing type, model, and provider error for a failed run", async () => {
     mockGetRecord.mockReturnValue({
-      id: "agent-id-123",
+      id: "agent-id-err",
+      result: "",
+      error: "feature-reviewer (anthropic/claude-sonnet-4): model failed to load",
+      display: { type: "feature-reviewer", description: "Reviews feature" },
+      lifecycle: { status: "error", startedAt: Date.now() - 1000, completedAt: Date.now() },
+      execution: { promise: Promise.resolve("") },
+      stats: {
+        lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+        toolUses: 0,
+        compactionCount: 0,
+      },
+    });
+
+    await expect(
+      executeAgentTool("tc-err", makeParams({ agent: "feature-reviewer" }), undefined, undefined, ctx),
+    ).rejects.toThrow(/feature-reviewer.*anthropic\/claude-sonnet-4.*model failed to load/);
+  });
+});
+
+describe("executeAgentTool — foreground result details", () => {
+  let ctx: ExtensionContext;
+
+  const stoppedReply = "Stopping after two failed edits.\n\nTwo files left untouched.";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    ctx = fakeCtx();
+    mockGetRecord.mockReturnValue(
+      makeAgentRecord({
+        result: stoppedReply,
+        lifecycle: { status: "stopped", stoppedBy: "user", startedAt: 1000, completedAt: 2000, started: true },
+        execution: { promise: Promise.resolve(stoppedReply) },
+      }),
+    );
+  });
+
+  it("carries the reply's opening line as the preview the collapsed row reads", async () => {
+    const { details } = await executeAgentTool("tc-fg-details", makeParams(), undefined, undefined, ctx);
+
+    expect(details?.replyPreview).toBe("Stopping after two failed edits.");
+  });
+
+  it("carries no settled status, output file or stop reason, because no reader needs them", async () => {
+    const { details } = await executeAgentTool("tc-fg-details", makeParams(), undefined, undefined, ctx);
+
+    expect(details).not.toHaveProperty("status");
+    expect(details).not.toHaveProperty("outputFile");
+    expect(details).not.toHaveProperty("stopReason");
+  });
+
+  it("hands the model the reply with the status note glued on, unchanged", async () => {
+    const { content } = await executeAgentTool("tc-fg-text", makeParams(), undefined, undefined, ctx);
+
+    expect(content[0].text).toBe(
+      "Stopping after two failed edits.\n\nTwo files left untouched." +
+        " (STOPPED BY THE USER before completion — output is partial; the task was NOT finished)",
+    );
+  });
+});
+
+describe("formatResultContent", () => {
+  function makeContentRecord(
+    overrides: { result?: string; error?: string; lifecycle?: Partial<AgentLifecycle> } = {},
+  ): AgentRecord {
+    const base: AgentRecord = {
+      id: "agent-id",
+      result: "done",
       display: { type: "general-purpose", description: "Test agent" },
-      lifecycle: { status: "running", startedAt: Date.now() },
+      lifecycle: { status: "completed", startedAt: Date.now(), started: true },
+      execution: { settled: false, settlementCount: 0 },
+      stats: {
+        lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+        toolUses: 0,
+        compactionCount: 0,
+      },
+    };
+    return {
+      ...base,
+      result: overrides.result ?? base.result,
+      error: overrides.error ?? base.error,
+      lifecycle: { ...base.lifecycle, ...overrides.lifecycle },
+    };
+  }
+
+  it("appends the recorded error message for error status", () => {
+    const content = formatResultContent(
+      makeContentRecord({ lifecycle: { status: "error", startedAt: Date.now() }, error: "model failed to load" }),
+    );
+
+    expect(content).toBe("done\n\nError: model failed to load");
+  });
+
+  it("keeps completed output unchanged (no error block)", () => {
+    expect(formatResultContent(makeContentRecord())).toBe("done");
+  });
+
+  it("keeps aborted output unchanged", () => {
+    const content = formatResultContent(makeContentRecord({ lifecycle: { status: "aborted", startedAt: Date.now() } }));
+
+    expect(content).toBe("done (hit the turn limit before completion; output may be incomplete)");
+  });
+
+  it("keeps turn_limited output unchanged", () => {
+    const content = formatResultContent(
+      makeContentRecord({ lifecycle: { status: "turn_limited", startedAt: Date.now() } }),
+    );
+
+    expect(content).toBe("done (wrapped up at the turn limit — output may be partial)");
+  });
+
+  it("does not append a dangling error block when error text is missing", () => {
+    const content = formatResultContent(makeContentRecord({ lifecycle: { status: "error", startedAt: Date.now() } }));
+
+    expect(content).toBe("done");
+  });
+
+  it("surfaces the watchdog reason with tool name and duration for watchdog stops", () => {
+    const content = formatResultContent(
+      makeContentRecord({
+        lifecycle: {
+          status: "stopped",
+          startedAt: Date.now(),
+          stoppedBy: "watchdog",
+          stopDetail: { kind: "tool", toolName: "bash", elapsedMs: 46 * 60_000 },
+        },
+      }),
+    );
+
+    expect(content).toContain("STOPPED BY WATCHDOG");
+    expect(content).toContain("bash");
+    expect(content).toContain("46m");
+  });
+  it("appends the stopped note to partial output for a ran-then-stopped agent", () => {
+    const content = formatResultContent(
+      makeContentRecord({
+        result: "partial work",
+        lifecycle: { status: "stopped", startedAt: Date.now(), stoppedBy: "user", started: true },
+      }),
+    );
+
+    expect(content).toContain("partial work");
+    expect(content).toContain("STOPPED BY THE USER");
+    expect(content).toContain("output is partial");
+  });
+
+  it("never claims partial output for a never-started stopped record", () => {
+    const content = formatResultContent(
+      makeContentRecord({
+        result: "",
+        lifecycle: { status: "stopped", startedAt: Date.now(), stoppedBy: "user", started: false },
+      }),
+    );
+
+    expect(content).toContain("before the agent started");
+    expect(content).toContain("NOT attempted");
+    expect(content).not.toContain("output is partial");
+  });
+
+  it("does not append an error block to a stopped record even when the run recorded an error", () => {
+    const content = formatResultContent(
+      makeContentRecord({
+        result: "partial",
+        error: "boom",
+        lifecycle: { status: "stopped", startedAt: Date.now(), stoppedBy: "user" },
+      }),
+    );
+
+    expect(content).toContain("partial");
+    expect(content).not.toContain("Error: boom");
+  });
+});
+
+describe("executeAgentTool — parent signal forwarding", () => {
+  let ctx: ExtensionContext;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockStoreState.forceBackground = false;
+    ctx = fakeCtx();
+    mockResolveSubagentTrust.mockReturnValue(true);
+    mockGetRecord.mockReturnValue({
+      id: "agent-id-sig",
+      result: "done",
+      display: { type: "general-purpose", description: "Test agent" },
+      lifecycle: { status: "completed", startedAt: Date.now() - 1000, completedAt: Date.now() },
       execution: { promise: Promise.resolve("done") },
-      stats: { toolUses: 0, turnCount: 1, lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 }, compactionCount: 0 },
+      stats: {
+        lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+        toolUses: 0,
+        compactionCount: 0,
+      },
     });
   });
 
-  it("forwards explicit provider/model-id to spawn", async () => {
-    await executeAgentTool(
-      "tc-model",
-      makeParams({ model: "cpa-responses/grok-4.5" }),
-      undefined,
-      undefined,
-      ctx,
-    );
+  it("forwards the execute signal to a foreground spawn", async () => {
+    const controller = new AbortController();
+    await executeAgentTool("tc-sig", makeParams(), controller.signal, undefined, ctx);
 
     expect(mockSpawn).toHaveBeenCalledTimes(1);
     const spawnOptions = mockSpawn.mock.calls[0][4];
-    expect(spawnOptions.model).toEqual({ provider: "cpa-responses", id: "grok-4.5" });
-    expect(spawnOptions.modelKey).toBe("cpa-responses/grok-4.5");
+    expect(spawnOptions.signal).toBe(controller.signal);
   });
 
-  it("resolves bare model id via registry getAvailable", async () => {
-    await executeAgentTool(
-      "tc-model-bare",
-      makeParams({ model: "grok-4.5" }),
-      undefined,
-      undefined,
-      ctx,
-    );
+  it("does not forward the signal to an explicit run_in_background spawn", async () => {
+    const controller = new AbortController();
+    await executeAgentTool("tc-bg-sig", makeParams({ run_in_background: true }), controller.signal, undefined, ctx);
 
     const spawnOptions = mockSpawn.mock.calls[0][4];
-    expect(spawnOptions.model).toEqual({ provider: "cpa-responses", id: "grok-4.5" });
-    expect(spawnOptions.modelKey).toBe("cpa-responses/grok-4.5");
+    expect(spawnOptions.isBackground).toBe(true);
+    expect(spawnOptions.signal).toBeUndefined();
   });
 
-  it("parses model:thinking shorthand and applies thinking", async () => {
-    await executeAgentTool(
-      "tc-model-think",
-      makeParams({ model: "grok-4.5:low" }),
-      undefined,
-      undefined,
-      ctx,
-    );
-
-    expect(mockSpawn).toHaveBeenCalledTimes(1);
-    const spawnOptions = mockSpawn.mock.calls[0][4];
-    expect(spawnOptions.model).toEqual({ provider: "cpa-responses", id: "grok-4.5" });
-    expect(spawnOptions.thinkingLevel).toBe("low");
-  });
-
-  it("prefers explicit thinking param over model:thinking suffix", async () => {
-    await executeAgentTool(
-      "tc-model-think-override",
-      makeParams({ model: "grok-4.5:low", thinking: "high" }),
-      undefined,
-      undefined,
-      ctx,
-    );
+  it("does not forward the signal when forceBackground is enabled", async () => {
+    mockStoreState.forceBackground = true;
+    const controller = new AbortController();
+    await executeAgentTool("tc-fg-sig", makeParams(), controller.signal, undefined, ctx);
 
     const spawnOptions = mockSpawn.mock.calls[0][4];
-    expect(spawnOptions.model).toEqual({ provider: "cpa-responses", id: "grok-4.5" });
-    expect(spawnOptions.thinkingLevel).toBe("high");
+    expect(spawnOptions.isBackground).toBe(true);
+    expect(spawnOptions.signal).toBeUndefined();
+  });
+});
+
+describe("executeAgentTool — queued foreground spawn", () => {
+  let ctx: ExtensionContext;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockStoreState.forceBackground = false;
+    ctx = fakeCtx();
+    mockResolveSubagentTrust.mockReturnValue(true);
   });
 
-  it("returns error when explicit model id does not exist", async () => {
-    const result = await executeAgentTool(
-      "tc-model-missing",
-      makeParams({ model: "does-not-exist:low" }),
-      undefined,
-      undefined,
-      ctx,
-    );
+  it("returns the real result for a queued foreground spawn, never an early empty string", async () => {
+    const gate = makeResolvablePromise();
+    const record: AgentRecord = {
+      id: "agent-id-queued",
+      result: undefined,
+      display: { type: "general-purpose", description: "Test agent" },
+      lifecycle: { status: "queued", startedAt: Date.now(), started: true },
+      execution: { promise: gate.promise as Promise<string>, settled: false, settlementCount: 0 },
+      stats: {
+        lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+        toolUses: 0,
+        compactionCount: 0,
+      },
+    };
+    mockGetRecord.mockReturnValue(record);
 
-    expect(mockSpawn).not.toHaveBeenCalled();
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("does-not-exist");
-    expect(result.content[0].text).toContain("list-models");
-  });
+    let toolSettled = false;
+    const toolResult = executeAgentTool("tc-queued", makeParams(), undefined, undefined, ctx);
+    void toolResult.then(() => {
+      toolSettled = true;
+    });
 
-  it("returns error when model is outside the active Model scope", async () => {
-    mockGetActiveScopedModelKeys.mockReturnValueOnce(
-      new Set(["test/parent-model"]),
-    );
+    // The subagent is queued — the tool call must stay suspended.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(toolSettled).toBe(false);
 
-    const result = await executeAgentTool(
-      "tc-model-scope",
-      makeParams({ model: "cpa-responses/grok-4.5" }),
-      undefined,
-      undefined,
-      ctx,
-    );
+    // A slot frees: the subagent starts and settles with its full result.
+    record.lifecycle.status = "completed";
+    record.result = "full result text";
+    gate.resolve("full result text");
+    const result = await toolResult;
 
-    expect(mockSpawn).not.toHaveBeenCalled();
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("cpa-responses/grok-4.5");
-    expect(result.content[0].text).toContain("model scope");
-    expect(result.content[0].text).toContain("test/parent-model");
-  });
-
-  it("allows models that are inside the active Model scope", async () => {
-    mockGetActiveScopedModelKeys.mockReturnValueOnce(
-      new Set(["cpa-responses/grok-4.5", "test/parent-model"]),
-    );
-
-    await executeAgentTool(
-      "tc-model-in-scope",
-      makeParams({ model: "cpa-responses/grok-4.5" }),
-      undefined,
-      undefined,
-      ctx,
-    );
-
-    expect(mockSpawn).toHaveBeenCalledTimes(1);
-    const spawnOptions = mockSpawn.mock.calls[0][4];
-    expect(spawnOptions.model).toEqual({ provider: "cpa-responses", id: "grok-4.5" });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toBe("full result text");
+    expect(result.content[0].text).not.toBe("");
   });
 });

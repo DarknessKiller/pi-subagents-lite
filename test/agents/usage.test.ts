@@ -1,40 +1,17 @@
 /**
  * usage.test.ts — Tests for usage tracking utilities.
- *
- * Tests cover:
- *   - LifetimeUsage type includes cost field
- *   - addUsage accumulates cost alongside tokens
- *   - getLifetimeTotal includes cost in sum
- *   - Backward compatibility (existing token fields unchanged)
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vite-plus/test";
 import {
   type LifetimeUsage,
+  type SessionLike,
   addUsage,
   getLifetimeTotal,
+  getSessionContextPercent,
   formatTokens,
   formatCost,
 } from "../../src/agents/usage.js";
-
-/* ------------------------------------------------------------------ */
-/*  LifetimeUsage type — cost field                                    */
-/* ------------------------------------------------------------------ */
-
-describe("LifetimeUsage", () => {
-  it("includes cost field", () => {
-    const u: LifetimeUsage = { input: 100, output: 50, cacheWrite: 10, cost: 5 };
-    expect(u.cost).toBe(5);
-  });
-
-  it("has correct shape with all fields", () => {
-    const u: LifetimeUsage = { input: 0, output: 0, cacheWrite: 0, cost: 0 };
-    expect(u).toHaveProperty("input");
-    expect(u).toHaveProperty("output");
-    expect(u).toHaveProperty("cacheWrite");
-    expect(u).toHaveProperty("cost");
-  });
-});
 
 /* ------------------------------------------------------------------ */
 /*  addUsage — cost accumulation                                       */
@@ -63,23 +40,115 @@ describe("addUsage", () => {
 });
 
 /* ------------------------------------------------------------------ */
-/*  getLifetimeTotal — includes cost                                   */
+/*  getLifetimeTotal — returns input + output only                        */
 /* ------------------------------------------------------------------ */
 
 describe("getLifetimeTotal", () => {
-  it("returns sum of input + output + cacheWrite + cost", () => {
+  it("returns sum of input + output only (no cacheWrite, no cost)", () => {
     const u: LifetimeUsage = { input: 100, output: 50, cacheWrite: 10, cost: 5 };
-    // 100 + 50 + 10 + 5 = 165
-    expect(getLifetimeTotal(u)).toBe(165);
+    // 100 + 50 = 150
+    expect(getLifetimeTotal(u)).toBe(150);
   });
 
   it("returns 0 for undefined", () => {
     expect(getLifetimeTotal(undefined)).toBe(0);
   });
 
-  it("returns 0 when all components are 0", () => {
-    const u: LifetimeUsage = { input: 0, output: 0, cacheWrite: 0, cost: 0 };
+  it("returns 0 when input and output are 0", () => {
+    const u: LifetimeUsage = { input: 0, output: 0, cacheWrite: 99, cost: 99 };
     expect(getLifetimeTotal(u)).toBe(0);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  getSessionContextPercent — direct context usage with legacy fallback */
+/* ------------------------------------------------------------------ */
+
+describe("getSessionContextPercent", () => {
+  const legacyStats: ReturnType<SessionLike["getSessionStats"]> = {
+    tokens: { input: 100, output: 50, cacheWrite: 10 },
+    contextUsage: { percent: 75 },
+  };
+
+  it("prefers the direct getter without computing session stats", () => {
+    const getSessionStats = vi.fn<SessionLike["getSessionStats"]>(() => legacyStats);
+    const getContextUsage = vi.fn<NonNullable<SessionLike["getContextUsage"]>>(() => ({ percent: 25 }));
+
+    expect(getSessionContextPercent({ getSessionStats, getContextUsage })).toBe(25);
+    expect(getContextUsage).toHaveBeenCalledOnce();
+    expect(getSessionStats).not.toHaveBeenCalled();
+  });
+
+  it("preserves the direct getter's session binding and reads fresh values", () => {
+    const session = {
+      percent: 0,
+      getSessionStats: vi.fn<SessionLike["getSessionStats"]>(() => legacyStats),
+      getContextUsage() {
+        return { percent: this.percent };
+      },
+    };
+
+    expect(getSessionContextPercent(session)).toBe(0);
+    session.percent = 50;
+    expect(getSessionContextPercent(session)).toBe(50);
+    expect(session.getSessionStats).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, { percent: null }])(
+    "returns null for unavailable direct usage (%j) without falling back",
+    (usage) => {
+      const getSessionStats = vi.fn<SessionLike["getSessionStats"]>(() => legacyStats);
+      const getContextUsage = vi.fn<NonNullable<SessionLike["getContextUsage"]>>(() => usage);
+
+      expect(getSessionContextPercent({ getSessionStats, getContextUsage })).toBeNull();
+      expect(getContextUsage).toHaveBeenCalledOnce();
+      expect(getSessionStats).not.toHaveBeenCalled();
+    },
+  );
+
+  it("returns null when the direct getter throws without falling back", () => {
+    const getSessionStats = vi.fn<SessionLike["getSessionStats"]>(() => legacyStats);
+    const getContextUsage = vi.fn<NonNullable<SessionLike["getContextUsage"]>>(() => {
+      throw new Error("Context usage unavailable");
+    });
+
+    expect(getSessionContextPercent({ getSessionStats, getContextUsage })).toBeNull();
+    expect(getSessionStats).not.toHaveBeenCalled();
+  });
+
+  it("falls back to legacy stats with the session binding intact", () => {
+    const session = {
+      percent: 0,
+      getSessionStats() {
+        return { ...legacyStats, contextUsage: { percent: this.percent } };
+      },
+    };
+
+    expect(getSessionContextPercent(session)).toBe(0);
+    session.percent = 40;
+    expect(getSessionContextPercent(session)).toBe(40);
+  });
+
+  it.each([undefined, { percent: null }])("returns null for unavailable legacy usage (%j)", (contextUsage) => {
+    const session: SessionLike = {
+      getSessionStats: () => ({ ...legacyStats, contextUsage }),
+    };
+
+    expect(getSessionContextPercent(session)).toBeNull();
+  });
+
+  it("returns null for an undefined session", () => {
+    expect(getSessionContextPercent(undefined)).toBeNull();
+  });
+
+  it("returns null when legacy stats throw", () => {
+    const session: SessionLike = {
+      getSessionStats() {
+        throw new Error("Session stats unavailable");
+      },
+    };
+
+    expect(getSessionContextPercent(session)).toBeNull();
   });
 });
 
@@ -109,6 +178,15 @@ describe("formatTokens", () => {
   it("rounds down (no decimal rounding issues)", () => {
     // 1234 → 1.234 → 1.2k
     expect(formatTokens(1234)).toBe("1.2k");
+  });
+  it("compact mode rounds thousands to whole k", () => {
+    expect(formatTokens(999, true)).toBe("999");
+    expect(formatTokens(12300, true)).toBe("12k");
+    expect(formatTokens(12500, true)).toBe("13k");
+  });
+
+  it("compact mode leaves the M range at 1 decimal", () => {
+    expect(formatTokens(1_200_000, true)).toBe("1.2M");
   });
 
   it("handles exactly 1 million", () => {

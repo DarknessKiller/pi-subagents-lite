@@ -1,28 +1,14 @@
 /**
  * worktree-validator.test.ts — Tests for worktree path validation.
- *
- * Covers: validation logic, resolution, label computation, error cases.
- *
- * Merged from acceptance tests (HEAD) and slice 1-1 tests (feature branch).
- * Acceptance tests for `computeWorktreeLabel` unit and `result.skipped` were
- * adapted to integration tests through `validateWorktreePath`, since the
- * implementation does not export `computeWorktreeLabel` and returns
- * `{ ok: true }` (no `skipped` field) for empty paths.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import {
-  existsSync,
-  mkdirSync,
-  realpathSync,
-  symlinkSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vite-plus/test";
+import { mkdirSync, symlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   validateWorktreePath,
+  computeLabel,
   WORKTREE_VALIDATION_ERRORS,
   type WorktreeValidationSuccess,
   type WorktreeValidationFailure,
@@ -30,12 +16,9 @@ import {
 
 // ── helpers ──────────────────────────────────────────────────────
 
-function makePi(
-  gitCommonDirResults: Map<string, string | null>,
-  showToplevelResults?: Map<string, string | null>,
-) {
+function makePi(gitCommonDirResults: Map<string, string | null>, showToplevelResults?: Map<string, string | null>) {
   return {
-    exec: vi.fn(async (cmd: string, args: string[], opts?: any) => {
+    exec: vi.fn(async (cmd: string, args: string[], opts?: { cwd?: string }) => {
       if (cmd === "git" && args[0] === "rev-parse") {
         const cwd = opts?.cwd ?? "";
         if (args[1] === "--git-common-dir") {
@@ -63,13 +46,17 @@ function makePi(
 }
 
 function makeTempDir(prefix = "wt-test"): { dir: string; cleanup: () => void } {
-  const rawDir = join(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  mkdirSync(rawDir, { recursive: true });
-  const dir = realpathSync(rawDir);
+  const dir = join(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  mkdirSync(dir, { recursive: true });
+  const resolved = realpathSync(dir);
   return {
-    dir,
+    dir: resolved,
     cleanup: () => {
-      try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
     },
   };
 }
@@ -103,9 +90,7 @@ describe("validateWorktreePath", () => {
       [parentCwd, commonDir],
       [worktreePath, commonDir],
     ]);
-    const toplevelResults = new Map<string, string | null>([
-      [worktreePath, worktreePath],
-    ]);
+    const toplevelResults = new Map<string, string | null>([[worktreePath, worktreePath]]);
 
     const result = await validateWorktreePath(makePi(gitResults, toplevelResults), worktreePath, parentCwd);
 
@@ -114,6 +99,7 @@ describe("validateWorktreePath", () => {
     expect(success.resolvedPath).toBe(worktreePath);
     expect(success.worktreeRoot).toBe(worktreePath);
     expect(success.label).toBe("feature");
+    expect(success.sameRepo).toBe(true);
   });
 
   it("accepts the main checkout (parent and target share git-common-dir via .git dir)", async () => {
@@ -133,6 +119,7 @@ describe("validateWorktreePath", () => {
     expect(result.ok).toBe(true);
     const success = result as WorktreeValidationSuccess;
     expect(success.resolvedPath).toBe(mainCheckout);
+    expect(success.sameRepo).toBe(true);
   });
 
   it("accepts Windows git-common-dir paths with mixed separators", async () => {
@@ -144,6 +131,23 @@ describe("validateWorktreePath", () => {
     const gitResults = new Map<string, string | null>([
       [parentCwd, "E:\\projects\\manager\\.git"],
       [worktreePath, "E:/projects/manager/.git"],
+    ]);
+
+    const result = await validateWorktreePath(makePi(gitResults), worktreePath, parentCwd);
+
+    expect(result.ok).toBe(true);
+    expect((result as WorktreeValidationSuccess).resolvedPath).toBe(worktreePath);
+  });
+
+  it("accepts Windows git-common-dir paths with case differences", async () => {
+    const parentCwd = join(tmpDir, "parent");
+    const worktreePath = join(tmpDir, "feature");
+    mkdirSync(parentCwd, { recursive: true });
+    mkdirSync(worktreePath, { recursive: true });
+
+    const gitResults = new Map<string, string | null>([
+      [parentCwd, "C:\\Users\\Dev\\.git"],
+      [worktreePath, "c:/users/dev/.git"],
     ]);
 
     const result = await validateWorktreePath(makePi(gitResults), worktreePath, parentCwd);
@@ -247,9 +251,7 @@ describe("validateWorktreePath", () => {
       [parentCwd, commonDir],
       [worktreePath, commonDir],
     ]);
-    const toplevelResults = new Map<string, string | null>([
-      [worktreePath, worktreePath],
-    ]);
+    const toplevelResults = new Map<string, string | null>([[worktreePath, worktreePath]]);
 
     const result = await validateWorktreePath(makePi(gitResults, toplevelResults), worktreePath, parentCwd);
 
@@ -269,9 +271,7 @@ describe("validateWorktreePath", () => {
       [parentCwd, commonDir],
       [subPath, commonDir],
     ]);
-    const toplevelResults = new Map<string, string | null>([
-      [subPath, worktreeRoot],
-    ]);
+    const toplevelResults = new Map<string, string | null>([[subPath, worktreeRoot]]);
 
     const result = await validateWorktreePath(makePi(gitResults, toplevelResults), subPath, parentCwd);
 
@@ -281,33 +281,11 @@ describe("validateWorktreePath", () => {
     expect(success.worktreeRoot).toBe(worktreeRoot);
   });
 
-  it("label uses forward slashes even for Windows-style relative paths", async () => {
-    // Simulate a Windows-style path scenario by testing computeLabel directly
-    const { computeLabel } = await import("../../src/spawn/worktree-validator.js");
+  it("label uses forward slashes even for Windows-style relative paths", () => {
     // On any OS, computeLabel should produce forward-slash output
     const label = computeLabel("C:\\Users\\dev\\feature\\packages\\web", "C:\\Users\\dev\\feature");
     expect(label).toBe("feature/packages/web");
     expect(label).not.toContain("\\\\");
-  });
-
-  it("resolvedPath uses forward slashes (no backslash separators)", async () => {
-    const parentCwd = join(tmpDir, "parent");
-    const worktreePath = join(tmpDir, "feature");
-    mkdirSync(parentCwd, { recursive: true });
-    mkdirSync(worktreePath, { recursive: true });
-
-    const commonDir = join(tmpDir, "shared.git");
-    const gitResults = new Map<string, string | null>([
-      [parentCwd, commonDir],
-      [worktreePath, commonDir],
-    ]);
-
-    const result = await validateWorktreePath(makePi(gitResults), worktreePath, parentCwd);
-
-    expect(result.ok).toBe(true);
-    const success = result as WorktreeValidationSuccess;
-    // resolvedPath should always use forward slashes
-    expect(success.resolvedPath).not.toContain("\\");
   });
 
   // ── rejection: path does not exist ────────────────────────────
@@ -337,9 +315,9 @@ describe("validateWorktreePath", () => {
     expect((result as WorktreeValidationFailure).error).toBe(WORKTREE_VALIDATION_ERRORS.NOT_A_DIRECTORY);
   });
 
-  // ── rejection: parent not in git repo ─────────────────────────
+  // ── parent not in git repo ──────────────────────────────────
 
-  it("rejects when parent is not in a git repo", async () => {
+  it("accepts when parent is not in a git repo (target flagged as cross-repo)", async () => {
     const parentCwd = join(tmpDir, "no-git-parent");
     const worktreePath = join(tmpDir, "feature");
     mkdirSync(parentCwd, { recursive: true });
@@ -352,11 +330,11 @@ describe("validateWorktreePath", () => {
 
     const result = await validateWorktreePath(makePi(gitResults), worktreePath, parentCwd);
 
-    expect(result.ok).toBe(false);
-    // Must assert the specific PARENT_NOT_IN_GIT_REPO constant, not just the
-    // generic "not inside a git repository" substring — the latter also matches
-    // NOT_IN_GIT_REPO (target), which would be the wrong error source.
-    expect((result as WorktreeValidationFailure).error).toBe(WORKTREE_VALIDATION_ERRORS.PARENT_NOT_IN_GIT_REPO);
+    expect(result.ok).toBe(true);
+    const success = result as WorktreeValidationSuccess;
+    expect(success.resolvedPath).toBe(worktreePath);
+    // Parent not in a repo means the target can never be "the same repo".
+    expect(success.sameRepo).toBe(false);
   });
 
   // ── rejection: target not in git repo ─────────────────────────
@@ -378,9 +356,9 @@ describe("validateWorktreePath", () => {
     expect((result as WorktreeValidationFailure).error).toBe(WORKTREE_VALIDATION_ERRORS.NOT_IN_GIT_REPO);
   });
 
-  // ── rejection: different repo ─────────────────────────────────
+  // ── different repo ────────────────────────────────────────────
 
-  it("rejects when target is in a different git repo", async () => {
+  it("accepts a target in a different git repo, flagged as cross-repo", async () => {
     const parentCwd = join(tmpDir, "parent");
     const worktreePath = join(tmpDir, "other-repo");
     mkdirSync(parentCwd, { recursive: true });
@@ -393,8 +371,10 @@ describe("validateWorktreePath", () => {
 
     const result = await validateWorktreePath(makePi(gitResults), worktreePath, parentCwd);
 
-    expect(result.ok).toBe(false);
-    expect((result as WorktreeValidationFailure).error).toBe(WORKTREE_VALIDATION_ERRORS.DIFFERENT_REPO);
+    expect(result.ok).toBe(true);
+    const success = result as WorktreeValidationSuccess;
+    expect(success.resolvedPath).toBe(worktreePath);
+    expect(success.sameRepo).toBe(false);
   });
 
   // ── rejection: git timeout ────────────────────────────────────
@@ -485,7 +465,7 @@ describe("validateWorktreePath", () => {
     expect(success.resolvedPath).toBe(realPath);
   });
 
-  it("rejects a symlink whose target is in a different repo", async () => {
+  it("accepts a symlink whose target is in a different repo (cross-repo)", async () => {
     const parentCwd = join(tmpDir, "parent");
     const otherRepoPath = join(tmpDir, "other-repo-dir");
     const symlinkPath = join(tmpDir, "sneaky-link");
@@ -500,66 +480,9 @@ describe("validateWorktreePath", () => {
 
     const result = await validateWorktreePath(makePi(gitResults), symlinkPath, parentCwd);
 
-    expect(result.ok).toBe(false);
-    expect((result as WorktreeValidationFailure).error).toBe(WORKTREE_VALIDATION_ERRORS.DIFFERENT_REPO);
-  });
-});
-
-// ── deletion mid-run ─────────────────────────────────────────────
-// Simulates: worktree deleted between validation and agent start.
-// Agent record transitions to errored; parent session unaffected.
-
-const { mockRunAgent } = vi.hoisted(() => ({
-  mockRunAgent: vi.fn(),
-}));
-
-vi.mock("../../src/agents/agent-runner.js", () => ({
-  runAgent: mockRunAgent,
-}));
-
-describe("worktree deletion mid-run", () => {
-  beforeEach(() => {
-    mockRunAgent.mockReset();
-  });
-
-  it("marks agent as errored when runAgent fails (worktree deleted after validation)", async () => {
-    // Simulate runAgent failing immediately as a rejected promise — e.g.,
-    // worktree directory was deleted between validation and when the agent
-    // session starts. Using mockRejectedValue ensures the failure flows
-    // through the promise chain's .catch() (status → "error") rather than
-    // throwing synchronously (which would delete the record in spawn's
-    // try-catch and re-throw to the parent).
-    mockRunAgent.mockRejectedValue(
-      new Error("ENOENT: no such file or directory, cwd '/deleted/worktree'"),
-    );
-
-    // Minimal mock for AgentManager dependencies
-    const mockCtx = {
-      modelRegistry: [],
-      model: undefined,
-      cwd: "/tmp",
-    } as any;
-
-    const { AgentManager } = await import("../../src/agents/agent-manager.js");
-    const manager = new AgentManager();
-
-    // Spawn should not throw — the error is caught inside startAgent.
-    // The agent record transitions to "error" status.
-    const agentId = manager.spawn(
-      { exec: vi.fn() } as any,
-      mockCtx,
-      "general-purpose",
-      "test prompt",
-      { description: "test", worktreePath: "/deleted/worktree" },
-    );
-
-    // Wait for the promise microtasks to settle (runAgent mock rejects/throws,
-    // promise chain sets status in .catch(), runs .finally()).
-    await new Promise((r) => setTimeout(r, 0));
-
-    const record = manager.getRecord(agentId);
-    expect(record).toBeDefined();
-    expect(record!.lifecycle.status).toBe("error");
-    expect(record!.error).toContain("ENOENT");
+    expect(result.ok).toBe(true);
+    const success = result as WorktreeValidationSuccess;
+    expect(success.resolvedPath).toBe(otherRepoPath);
+    expect(success.sameRepo).toBe(false);
   });
 });

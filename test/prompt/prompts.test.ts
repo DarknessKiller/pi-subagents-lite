@@ -1,36 +1,11 @@
 /**
  * prompts.test.ts — Tests for system prompt building with skills.
- *
- * Covers:
- *   - buildAgentPrompt with skillMetas (via formatSkillsForPrompt)
- *   - buildAgentPrompt with skillBlocks (preloaded in available_skills with content tag)
- *   - buildAgentPrompt with both (merged into single available_skills block)
- *   - XML escaping of special characters (Pi's full XML escaping)
- *   - System prompt modes (replace, inherit, custom)
  */
 
-import { describe, it, expect, vi } from "vitest";
-import { buildAgentPrompt } from "../../src/prompt/prompts.ts";
-import type { AgentConfig, EnvInfo } from "../../src/types.ts";
-
-vi.mock("@earendil-works/pi-coding-agent", async () => {
-  const actual = await vi.importActual<typeof import("@earendil-works/pi-coding-agent")>("@earendil-works/pi-coding-agent");
-  return {
-    ...actual,
-    // Return only <skill> elements — buildAgentPrompt extracts these with regex
-    // and adds its own intro text and <available_skills> wrapper.
-    formatSkillsForPrompt: vi.fn((skills: any[]) => {
-      return skills
-        .filter((s: any) => !s.disableModelInvocation)
-        .map((s: any) => `<skill><name>${escapeXml(s.name)}</name><description>${escapeXml(s.description)}</description><location>${escapeXml(s.filePath)}</location></skill>`)
-        .join("\n");
-    }),
-  };
-});
-
-function escapeXml(str: string): string {
-  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
-}
+import { describe, it, expect } from "vite-plus/test";
+import { buildAgentPrompt } from "../../src/prompt/prompts.js";
+import type { AgentConfig } from "../../src/agents/types.js";
+import type { EnvInfo } from "../../src/types.js";
 
 const baseConfig: AgentConfig = {
   name: "test-agent",
@@ -51,7 +26,12 @@ describe("buildAgentPrompt", () => {
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {
       skillMetas: [
         { name: "tdd", description: "TDD workflow", location: "/skills/tdd/SKILL.md", disableModelInvocation: false },
-        { name: "debug", description: "Debugging workflow", location: "/skills/debug/SKILL.md", disableModelInvocation: false },
+        {
+          name: "debug",
+          description: "Debugging workflow",
+          location: "/skills/debug/SKILL.md",
+          disableModelInvocation: false,
+        },
       ],
     });
 
@@ -64,7 +44,6 @@ describe("buildAgentPrompt", () => {
     expect(result).toContain("<description>Debugging workflow</description>");
     expect(result).toContain("<location>/skills/debug/SKILL.md</location>");
     expect(result).toContain("</available_skills>");
-    // Should include instruction to use read tool
     expect(result).toContain("Use the read tool to load a skill's file");
   });
 
@@ -75,7 +54,6 @@ describe("buildAgentPrompt", () => {
       ],
     });
 
-    // Should be in available_skills block
     expect(result).toContain("<available_skills>");
     expect(result).toContain("<skill><name>tdd</name><description>TDD workflow</description><content>");
     expect(result).toContain("## TDD Steps");
@@ -87,20 +65,23 @@ describe("buildAgentPrompt", () => {
   it("merges both into single available_skills block", () => {
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {
       skillMetas: [
-        { name: "debug", description: "Debug workflow", location: "/skills/debug/SKILL.md", disableModelInvocation: false },
+        {
+          name: "debug",
+          description: "Debug workflow",
+          location: "/skills/debug/SKILL.md",
+          disableModelInvocation: false,
+        },
       ],
-      skillBlocks: [
-        { name: "tdd", description: "TDD workflow", content: "Full TDD content here" },
-      ],
+      skillBlocks: [{ name: "tdd", description: "TDD workflow", content: "Full TDD content here" }],
     });
 
-    // Both in available_skills
     expect(result).toContain("<available_skills>");
     expect(result).toContain("<name>debug</name>");
     expect(result).toContain("<description>Debug workflow</description>");
     expect(result).toContain("<location>/skills/debug/SKILL.md</location>");
-    expect(result).toContain("<skill><name>tdd</name><description>TDD workflow</description><content>Full TDD content here</content></skill>");
-    // Single block
+    expect(result).toContain(
+      "<skill><name>tdd</name><description>TDD workflow</description><content>Full TDD content here</content></skill>",
+    );
     const blockCount = (result.match(/<available_skills>/g) || []).length;
     expect(blockCount).toBe(1);
     // No separate markdown dump
@@ -110,7 +91,12 @@ describe("buildAgentPrompt", () => {
   it("escapes XML special characters in skill metadata (Pi's full escaping)", () => {
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {
       skillMetas: [
-        { name: "test", description: 'Use <code> & "quotes"', location: "/path/to/skill", disableModelInvocation: false },
+        {
+          name: "test",
+          description: 'Use <code> & "quotes"',
+          location: "/path/to/skill",
+          disableModelInvocation: false,
+        },
       ],
     });
 
@@ -130,8 +116,18 @@ describe("buildAgentPrompt", () => {
   it("excludes skills with disableModelInvocation=true via formatSkillsForPrompt", () => {
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {
       skillMetas: [
-        { name: "visible", description: "Visible skill", location: "/skills/visible/SKILL.md", disableModelInvocation: false },
-        { name: "hidden", description: "Hidden skill", location: "/skills/hidden/SKILL.md", disableModelInvocation: true },
+        {
+          name: "visible",
+          description: "Visible skill",
+          location: "/skills/visible/SKILL.md",
+          disableModelInvocation: false,
+        },
+        {
+          name: "hidden",
+          description: "Hidden skill",
+          location: "/skills/hidden/SKILL.md",
+          disableModelInvocation: true,
+        },
       ],
     });
 
@@ -145,21 +141,17 @@ describe("buildAgentPrompt — system prompt modes", () => {
   it("replace mode (default): generic header + env + agent's systemPrompt in agent_instructions", () => {
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {}, "replace");
 
-    // Should have generic header
     expect(result).toContain("You are a Pi, an expert coding sub-agent.");
     expect(result).toContain("You have been invoked to handle a specific task autonomously.");
 
-    // Should have active_agent tag
     expect(result).toContain(`<active_agent name="${baseConfig.name}"/>`);
 
-    // Should have env block
     expect(result).toContain("# Environment");
     expect(result).toContain("Working directory: /test/cwd");
     expect(result).toContain("Git repository: yes");
     expect(result).toContain("Branch: main");
     expect(result).toContain("Platform: linux");
 
-    // Should have agent's systemPrompt in agent_instructions tags
     expect(result).toContain("<agent_instructions>");
     expect(result).toContain(baseConfig.systemPrompt);
     expect(result).toContain("</agent_instructions>");
@@ -169,23 +161,18 @@ describe("buildAgentPrompt — system prompt modes", () => {
     const parentPrompt = "You are the parent agent. You have access to all tools.";
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, { parentSystemPrompt: parentPrompt }, "inherit");
 
-    // Should have parent prompt verbatim at the start
     expect(result.startsWith(parentPrompt)).toBe(true);
 
-    // Should have active_agent tag after parent prompt
     const afterParent = result.slice(parentPrompt.length);
     expect(afterParent).toContain(`<active_agent name="${baseConfig.name}"/>`);
 
-    // Should have env block
     expect(result).toContain("# Environment");
     expect(result).toContain("Working directory: /test/cwd");
 
-    // Should have agent's systemPrompt in agent_instructions tags
     expect(result).toContain("<agent_instructions>");
     expect(result).toContain(baseConfig.systemPrompt);
     expect(result).toContain("</agent_instructions>");
 
-    // Should NOT have generic header
     expect(result).not.toContain("You are a Pi, an expert coding sub-agent.");
   });
 
@@ -193,30 +180,24 @@ describe("buildAgentPrompt — system prompt modes", () => {
     const customPrompt = "You are a specialized agent for code review tasks.";
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, { customSystemPrompt: customPrompt }, "custom");
 
-    // Should have custom prompt at the start
     expect(result.startsWith(customPrompt)).toBe(true);
 
-    // Should have active_agent tag after custom prompt
     const afterCustom = result.slice(customPrompt.length);
     expect(afterCustom).toContain(`<active_agent name="${baseConfig.name}"/>`);
 
-    // Should have env block
     expect(result).toContain("# Environment");
     expect(result).toContain("Working directory: /test/cwd");
 
-    // Should have agent's systemPrompt in agent_instructions tags
     expect(result).toContain("<agent_instructions>");
     expect(result).toContain(baseConfig.systemPrompt);
     expect(result).toContain("</agent_instructions>");
 
-    // Should NOT have generic header
     expect(result).not.toContain("You are a Pi, an expert coding sub-agent.");
   });
 
   it("inherit mode falls back to replace when parentSystemPrompt is missing", () => {
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {}, "inherit");
 
-    // Should have generic header (fallback)
     expect(result).toContain("You are a Pi, an expert coding sub-agent.");
     expect(result).toContain("You have been invoked to handle a specific task autonomously.");
   });
@@ -224,38 +205,28 @@ describe("buildAgentPrompt — system prompt modes", () => {
   it("custom mode falls back to replace when customSystemPrompt is missing", () => {
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {}, "custom");
 
-    // Should have generic header (fallback)
     expect(result).toContain("You are a Pi, an expert coding sub-agent.");
     expect(result).toContain("You have been invoked to handle a specific task autonomously.");
   });
+});
 
-  it("agent's systemPrompt is always in agent_instructions tags regardless of mode", () => {
-    const parentPrompt = "Parent prompt.";
-    const customPrompt = "Custom prompt.";
-
-    const replaceResult = buildAgentPrompt(baseConfig, "/test/cwd", env, {}, "replace");
-    const inheritResult = buildAgentPrompt(baseConfig, "/test/cwd", env, { parentSystemPrompt: parentPrompt }, "inherit");
-    const customResult = buildAgentPrompt(baseConfig, "/test/cwd", env, { customSystemPrompt: customPrompt }, "custom");
-
-    for (const result of [replaceResult, inheritResult, customResult]) {
-      expect(result).toContain("<agent_instructions>");
-      expect(result).toContain(baseConfig.systemPrompt);
-      expect(result).toContain("</agent_instructions>");
-    }
+describe("buildAgentPrompt — cache prefix", () => {
+  it("keeps the prompt prefix shared across agent identities for prompt caching", () => {
+    const first = buildAgentPrompt(baseConfig, "/test/cwd", env);
+    const second = buildAgentPrompt({ ...baseConfig, name: "other-agent" }, "/test/cwd", env);
+    expect(first.split("<active_agent")[0]).toBe(second.split("<active_agent")[0]);
   });
 });
 
 describe("buildAgentPrompt — context files (AGENTS.md)", () => {
   it("includes project_context block when contextFiles provided", () => {
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {
-      contextFiles: [
-        { path: "/test/cwd/AGENTS.md", content: "Always use TDD." },
-      ],
+      contextFiles: [{ path: "/test/cwd/AGENTS.md", content: "Always use TDD." }],
     });
 
     expect(result).toContain("<project_context>");
     expect(result).toContain("Project-specific instructions and guidelines:");
-    expect(result).toContain("<project_instructions path=\"/test/cwd/AGENTS.md\">");
+    expect(result).toContain('<project_instructions path="/test/cwd/AGENTS.md">');
     expect(result).toContain("Always use TDD.");
     expect(result).toContain("</project_instructions>");
     expect(result).toContain("</project_context>");
@@ -269,20 +240,16 @@ describe("buildAgentPrompt — context files (AGENTS.md)", () => {
       ],
     });
 
-    expect(result).toContain("<project_instructions path=\"/home/AGENTS.md\">");
+    expect(result).toContain('<project_instructions path="/home/AGENTS.md">');
     expect(result).toContain("Global guidelines.");
-    expect(result).toContain("<project_instructions path=\"/test/cwd/AGENTS.md\">");
+    expect(result).toContain('<project_instructions path="/test/cwd/AGENTS.md">');
     expect(result).toContain("Project guidelines.");
   });
 
   it("places project_context before agent_instructions and after base prompt", () => {
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {
-      contextFiles: [
-        { path: "/test/cwd/AGENTS.md", content: "Context content." },
-      ],
-      skillBlocks: [
-        { name: "tdd", description: "TDD workflow", content: "TDD content." },
-      ],
+      contextFiles: [{ path: "/test/cwd/AGENTS.md", content: "Context content." }],
+      skillBlocks: [{ name: "tdd", description: "TDD workflow", content: "TDD content." }],
     });
 
     const agentInstructionsStart = result.indexOf("<agent_instructions>");
@@ -311,9 +278,7 @@ describe("buildAgentPrompt — context files (AGENTS.md)", () => {
 
   it("escapes XML in context file paths but not content", () => {
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {
-      contextFiles: [
-        { path: "/path/<with>/special.md", content: "Use <tag> syntax." },
-      ],
+      contextFiles: [{ path: "/path/<with>/special.md", content: "Use <tag> syntax." }],
     });
 
     // Path in attribute is escaped
@@ -325,69 +290,6 @@ describe("buildAgentPrompt — context files (AGENTS.md)", () => {
 
 describe("buildAgentPrompt — inherit mode scaffolding stripping", () => {
   const parentBase = "You are a helpful AI assistant. You follow instructions carefully.";
-
-  it("strips <project_context>...</project_context> block", () => {
-    const parentPrompt = `${parentBase}
-
-<project_context>
-
-Project-specific instructions and guidelines:
-
-<project_instructions path="/home/user/AGENTS.md">
-Always use TDD.
-</project_instructions>
-
-</project_context>`;
-
-    const result = buildAgentPrompt(baseConfig, "/test/cwd", env, { parentSystemPrompt: parentPrompt }, "inherit");
-
-    expect(result).toContain(parentBase);
-    expect(result).not.toContain("<project_context>");
-    expect(result).not.toContain("Always use TDD.");
-    expect(result).not.toContain("</project_context>");
-  });
-
-  it("strips skills block (text intro + <available_skills>)", () => {
-    const parentPrompt = `${parentBase}
-
-The following skills provide specialized instructions for specific tasks.
-Use the read tool to load a skill's file when the task matches its description.
-When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.
-
-<available_skills>
-<skill><name>tdd</name><description>TDD workflow</description><location>/skills/tdd/SKILL.md</location></skill>
-</available_skills>`;
-
-    const result = buildAgentPrompt(baseConfig, "/test/cwd", env, { parentSystemPrompt: parentPrompt }, "inherit");
-
-    expect(result).toContain(parentBase);
-    expect(result).not.toContain("<available_skills>");
-    expect(result).not.toContain("The following skills provide");
-    expect(result).not.toContain("Use the read tool to load a skill");
-    expect(result).not.toContain("</available_skills>");
-  });
-
-  it("strips Current date: line", () => {
-    const parentPrompt = `${parentBase}
-
-Current date: 2026-06-17`;
-
-    const result = buildAgentPrompt(baseConfig, "/test/cwd", env, { parentSystemPrompt: parentPrompt }, "inherit");
-
-    expect(result).toContain(parentBase);
-    expect(result).not.toContain("Current date:");
-  });
-
-  it("strips Current working directory: line", () => {
-    const parentPrompt = `${parentBase}
-
-Current working directory: /home/user/project`;
-
-    const result = buildAgentPrompt(baseConfig, "/test/cwd", env, { parentSystemPrompt: parentPrompt }, "inherit");
-
-    expect(result).toContain(parentBase);
-    expect(result).not.toContain("Current working directory:");
-  });
 
   it("strips all scaffolding sections together", () => {
     const parentPrompt = `You are a Pi, an expert coding sub-agent.
@@ -437,6 +339,8 @@ Current working directory: /home/user/project`;
     expect(result).not.toContain("<available_skills>");
     expect(result).not.toContain("</available_skills>");
     expect(result).not.toContain("The following skills provide");
+    expect(result).not.toContain("Use the read tool to load a skill");
+    expect(result).not.toContain("Always use TDD.");
     expect(result).not.toContain("Current date:");
     expect(result).not.toContain("Current working directory:");
     // Subagent adds its own env block
@@ -489,7 +393,7 @@ Current working directory: /tmp`;
 
     const result = buildAgentPrompt(baseConfig, "/test/cwd", env, { parentSystemPrompt: parentPrompt }, "inherit");
 
-    expect(result).toContain("Use <code> blocks & \"quotes\" carefully.");
+    expect(result).toContain('Use <code> blocks & "quotes" carefully.');
     expect(result).toContain("Here's a path: /home/user/file.ts");
   });
 
@@ -500,10 +404,16 @@ Current working directory: /tmp`;
 <project_instructions path="/old/AGENTS.md">Old content.</project_instructions>
 </project_context>`;
 
-    const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {
-      parentSystemPrompt: parentPrompt,
-      contextFiles: [{ path: "/new/AGENTS.md", content: "New content." }],
-    }, "inherit");
+    const result = buildAgentPrompt(
+      baseConfig,
+      "/test/cwd",
+      env,
+      {
+        parentSystemPrompt: parentPrompt,
+        contextFiles: [{ path: "/new/AGENTS.md", content: "New content." }],
+      },
+      "inherit",
+    );
 
     // Old context stripped
     expect(result).not.toContain("Old content.");
@@ -519,10 +429,16 @@ Current working directory: /tmp`;
 <skill><name>old-skill</name><description>Old</description></skill>
 </available_skills>`;
 
-    const result = buildAgentPrompt(baseConfig, "/test/cwd", env, {
-      parentSystemPrompt: parentPrompt,
-      skillMetas: [{ name: "new-skill", description: "New", location: "/skills/new", disableModelInvocation: false }],
-    }, "inherit");
+    const result = buildAgentPrompt(
+      baseConfig,
+      "/test/cwd",
+      env,
+      {
+        parentSystemPrompt: parentPrompt,
+        skillMetas: [{ name: "new-skill", description: "New", location: "/skills/new", disableModelInvocation: false }],
+      },
+      "inherit",
+    );
 
     // Old skills stripped
     expect(result).not.toContain("old-skill");

@@ -1,24 +1,31 @@
+import type { ImageContent, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { AgentSession, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentOutputLog } from "./agents/output-file.ts";
+import type { LifetimeUsage, AgentUsage } from "./agents/usage.ts";
+import type { SubagentType, AgentInvocation } from "./agents/types.ts";
+import type { WorkflowDisplayItem } from "./workflows/stream-view.ts";
+
+export type ThinkingLevel = ModelThinkingLevel;
+
 /**
- * Type definitions for the subagent system.
+ * A configured thinking choice: a concrete level, or `parent` — the parent
+ * session's current level. `parent` never survives resolution, so it never
+ * reaches a child session, a run option, or a stored invocation record.
  */
+export type ThinkingChoice = ThinkingLevel | "parent";
 
-import type { ImageContent, Model } from "@earendil-works/pi-ai";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import type { AgentOutputLog } from "./agents/output-file.js";
-import type { LifetimeUsage, AgentUsage } from "./agents/usage.js";
-import type { SubagentType, AgentInvocation } from "./agents/types.js";
-
-/**
- * Thinking level for agent models.
- * Known levels: off, minimal, low, medium, high, xhigh, max.
- * Free-form strings are also allowed (provider-specific thinking maps).
- */
-export type ThinkingLevel = string;
-
-/** Tool activity event: start/end of a tool invocation. */
 export interface ToolActivity {
   type: "start" | "end";
   toolName: string;
+  /** SDK tool call id; absent on synthetic events (e.g. extension-error end). */
+  toolCallId?: string;
+}
+
+/** Widget live-view state: per-agent transient display data, fed by tool/stream callbacks. */
+export interface LiveView {
+  /** Active tool calls, keyed by tool call id (`toolName_timestamp` without one); the value is the tool name. */
+  activeTools: Map<string, string>;
+  responseText: string;
 }
 
 /**
@@ -36,16 +43,46 @@ export interface RunTunables {
 
 export interface AgentRecord {
   id: string;
+  /**
+   * Present only on a Workflow run record, and its presence is the kind tag: a run has no
+   * session, no watchdog, no model slot and no usage accounting. The facts are frozen at create.
+   */
+  workflow?: WorkflowRunInfo;
   result?: string;
   error?: string;
-  /** Lifecycle state: status, timestamps. */
   lifecycle: AgentLifecycle;
-  /** Display-oriented info: type, description, output file, invocation. */
   display: AgentDisplayInfo;
-  /** Execution internals: session, abort controller, pending steers. */
   execution: AgentExecutionState;
-  /** Accumulated statistics: usage, tool uses, turns. */
   stats: AgentAccumulatedStats;
+}
+
+/** One remote Workflow run, as the record has to remember it. The endpoint it went to is the
+ * record's `display.description`, written already safe. */
+export interface WorkflowRunInfo {
+  /** Workflow file name, as the agent selected it. */
+  name: string;
+  /** The server's own run id (`workflow_id`). */
+  remoteId: string;
+  /**
+   * The monitor's latest progress snapshot, kept current for the run's whole life, not just the
+   * tool call that first displayed it. Display data, never a status.
+   */
+  progress?: string[];
+  /**
+   * The same snapshot as the typed items `progress` spells, kept so a surface can label each entry
+   * with its node and colour it by that node's state. Every string in it already crossed the run's
+   * publisher, so it is as safe to paint as `progress`; the two are written together, from one
+   * snapshot. Display data, never a status.
+   */
+  items?: WorkflowDisplayItem[];
+  /**
+   * The monitor's latest running-state note, not a lifecycle status. Kinds and their clearing rules:
+   * `unknown` (reads failed) falls to an authoritative `running` read; `stop-failed` (the endpoint
+   * refused the stop) and `interrupted` (a parent interrupt's stop the endpoint did not confirm)
+   * stand until settlement, and a refused stop outranks a later note of either other kind. A later
+   * hand-back replaces a note of a lesser kind only. A noted run remains stoppable.
+   */
+  note?: string;
 }
 
 export interface EnvInfo {
@@ -77,30 +114,48 @@ export interface SpawnConfig extends RunTunables {
   modelKey?: string;
   worktreePath?: string;
   worktreeLabel?: string;
+  /**
+   * Whether the subagent session treats the target project as trusted.
+   * Absent/true = load project resources; false = ignore them (untrusted
+   * cross-repo target, resolved by the trust gate).
+   */
+  projectTrusted?: boolean;
   invocation?: AgentInvocation;
 }
 
 /** How many characters of agent ID to show in display. */
 export const SHORT_ID_LENGTH = 8;
 
-/** Reason for a context compaction event. */
 export type CompactionReason = "manual" | "threshold" | "overflow";
 
-/** Info payload emitted when a session compacts successfully. */
 export interface CompactionInfo {
   reason: CompactionReason;
   tokensBefore: number;
 }
 
-// ---------------------------------------------------------------------------
-// Sub-object interfaces for decomposed AgentRecord
-// ---------------------------------------------------------------------------
+// --- Sub-object interfaces for decomposed AgentRecord ---
 
-/** Possible agent lifecycle statuses. */
 export type AgentStatus = "queued" | "running" | "completed" | "turn_limited" | "aborted" | "stopped" | "error";
 
-/** Who initiated an agent stop: "user" via UI menu, or "agent" via StopAgent tool. */
-export type StopInitiator = "user" | "agent";
+/** Retention and management classify by the record's status, not by execution cleanup. */
+export function isActiveRecord(record: AgentRecord): boolean {
+  return record.lifecycle.status === "running" || record.lifecycle.status === "queued";
+}
+
+/**
+ * The states a Workflow run settles in (US-18): GET's `completed`, GET's failure (`failed` and
+ * `interrupted` both map here with their reason), and an acknowledged remote stop. A run whose
+ * state is unknown never settles — it stays running.
+ */
+export type WorkflowSettlementStatus = Extract<AgentStatus, "completed" | "error" | "stopped">;
+
+/** Who initiated an agent stop: "user" via UI menu, "agent" via StopAgent tool, or "watchdog" (stuck-agent detection). */
+export type StopInitiator = "user" | "agent" | "watchdog";
+
+/** Structured reason for a watchdog stop: which check fired, and the offending tool for tool kills. */
+export type WatchdogStopDetail =
+  | { kind: "tool"; toolName: string; elapsedMs: number }
+  | { kind: "idle"; elapsedMs: number };
 
 /**
  * Lifecycle state: when the agent started, completed, and its current status.
@@ -111,12 +166,14 @@ export interface AgentLifecycle {
   startedAt: number;
   completedAt?: number;
   stoppedBy?: StopInitiator;
+  /** Reason detail for watchdog stops (tool name + elapsed). Absent for user/agent stops. */
+  stopDetail?: WatchdogStopDetail;
   /**
-   * Whether the result has been read by the LLM (foreground return or background nudge).
-   * cleanup() preserves terminal records until this is set, so a completed background
-   * agent whose nudge hasn't fired yet isn't evicted before the LLM reads the result.
+   * Whether the agent ever started running. Set false at spawn, flipped true
+   * synchronously in startAgent before the run — distinguishes never-started
+   * stops from ran-then-stopped ones so the status note is accurate.
    */
-  resultConsumed?: boolean;
+  started: boolean;
 }
 
 /**
@@ -132,7 +189,6 @@ export interface AgentDisplayInfo {
   invocation?: AgentInvocation;
   /** The tool_use_id from the original Agent tool call. */
   toolCallId?: string;
-  /** Resolved absolute path of the worktree this agent is running in. */
   worktreePath?: string;
   /** Short display label for the worktree (e.g., "feature" or "feature/packages/web"). */
   worktreeLabel?: string;
@@ -145,28 +201,83 @@ export interface AgentDisplayInfo {
 export interface AgentExecutionState {
   session?: AgentSession;
   abortController?: AbortController;
+  /**
+   * Completion gate, created at spawn, opened exactly once at the terminal
+   * transition; never the run's own promise.
+   */
   promise?: Promise<string>;
-  /** Whether the current execution promise has fully settled. */
-  settled?: boolean;
-  /** Resolved model key used for concurrency accounting. */
-  modelKey?: string;
-  /** Grace turns retained for direct follow-up prompts. */
-  graceTurns?: number;
-  /** Steering messages queued before the session was ready. */
+  /** Steering messages (with optional navigator images) queued before the session was ready. */
   pendingSteers?: Array<{ message: string; images?: ImageContent[] }>;
   /** Lifecycle wrapper for the output file stream. */
   outputLog?: AgentOutputLog;
+  /**
+   * Model key the spawn reserved a concurrency slot for. Set at spawn; used
+   * to re-reserve the slot when a settled agent is continued. Undefined when
+   * the spawn had no model key (re-reservation is skipped entirely).
+   */
+  modelKey?: string;
+  /** Spawn-time grace turns, reused when a settled agent is continued. */
+  graceTurns?: number;
+  /**
+   * Whether the run promise chain has fully settled (its .finally ran).
+   * False at spawn and while a continuation is running; true after every
+   * settlement. Guards continuation against racing settlement cleanup.
+   */
+  settled: boolean;
+  /**
+   * Number of settlements so far (first run = 1, each continuation run
+   * increments). Written at the top of the shared settlement chain's
+   * .finally, before the completion callback fires, so the coordinator can
+   * tell a continuation settlement from the first one. Never-started stops
+   * (queued stop, already-aborted spawn) never increment it.
+   */
+  settlementCount: number;
+  /**
+   * Spawning-session ExtensionContext, attached by the coordinator at spawn
+   * for every spawn. Kept for the record's lifetime so the UI-notify
+   * fallback can reach a live context on any later nudge (continuations of
+   * foreground agents included). Dies with the record at Clear/dispose.
+   */
+  spawnCtx?: ExtensionContext;
+  /**
+   * Lifetime cost already added to the session total (tallyCompletion
+   * baseline). Undefined until the first settlement; continuations add only
+   * the delta since the last tally.
+   */
+  talliedCost?: number;
+  /**
+   * Widget live-view state, attached by the coordinator at spawn. Retained
+   * across settlement so a continuation keeps feeding the same view.
+   */
+  liveView?: LiveView;
+  /**
+   * Coordinator-supplied live-view bridge (tool activity + streamed text), captured at spawn and
+   * re-wired on continuation. Without it the widget would show a static "thinking…" while a
+   * continued agent runs.
+   */
+  liveViewCallbacks?: Pick<RunCallbacks, "onToolActivity" | "onTextDelta">;
+  /**
+   * How a Workflow run's execution ends when the manager asks: "stop" requests the remote stop,
+   * "shutdown" ends this session's observation only. It never settles the record synchronously —
+   * a remote run's status follows the endpoint's answer.
+   */
+  endWorkflowRun?: (reason: "stop" | "shutdown") => void;
+  /**
+   * Be told this record's own display changed, by whoever is watching it live (a Workflow run's
+   * details view). Attached by the run next to its record; the returned function stops the watching.
+   */
+  watchSnapshot?: (onChange: () => void) => () => void;
 }
 
 /**
  * Accumulated statistics: usage breakdown, tool uses, turn count.
- * Used by widget stats, footer rendering, and tool result details.
+ * Used by widget (stats display), navigator footer, tool-execution (details building), menus (result viewer).
  */
 export interface AgentAccumulatedStats {
   /**
    * Lifetime usage breakdown, accumulated via `message_end` events. Survives
-   * compaction. Total = input + output + cacheWrite + cost (cacheRead deliberately
-   * excluded — see issue #38). Initialized to zeros at spawn.
+   * compaction. Total = input + output (see getLifetimeTotal; cacheRead/cacheWrite
+   * and cost deliberately excluded — see issue #38). Initialized to zeros at spawn.
    */
   lifetimeUsage: LifetimeUsage;
   toolUses: number;
@@ -176,10 +287,6 @@ export interface AgentAccumulatedStats {
   maxTurns?: number;
   /** Number of times this agent's session has compacted. Initialized to 0 at spawn. */
   compactionCount: number;
-  /** Previous input token count for delta estimation (vLLM doesn't report cache hits). */
-  prevInputTokens?: number;
   /** Last-known context usage percentage (0–100), captured at completion. */
   contextPercent?: number | null;
 }
-
-

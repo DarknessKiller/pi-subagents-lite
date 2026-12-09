@@ -6,40 +6,16 @@
  * no-sub-subagent exclude policy.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
 
 // Import the module under test
 import {
   resolveVisibleTools,
-  EXCLUDED_TOOL_NAMES,
-  BUILTIN_TOOL_NAMES,
+  resolveSessionToolOptions,
   getConfig,
   registerAgents,
 } from "../../src/agents/agent-types.js";
-import type { AgentConfig } from "../../src/types.ts";
-
-/* ------------------------------------------------------------------ */
-/*  Sanity: constants                                                 */
-/* ------------------------------------------------------------------ */
-
-describe("EXCLUDED_TOOL_NAMES", () => {
-  it("contains 'Agent' to prevent sub-subagent spawning", () => {
-    expect(EXCLUDED_TOOL_NAMES).toContain("Agent");
-  });
-});
-
-describe("BUILTIN_TOOL_NAMES", () => {
-  it("is exported and non-empty", () => {
-    expect(BUILTIN_TOOL_NAMES.length).toBeGreaterThan(0);
-  });
-
-  it("includes core built-in tools", () => {
-    expect(BUILTIN_TOOL_NAMES).toContain("read");
-    expect(BUILTIN_TOOL_NAMES).toContain("bash");
-    expect(BUILTIN_TOOL_NAMES).toContain("edit");
-    expect(BUILTIN_TOOL_NAMES).toContain("write");
-  });
-});
+import type { AgentConfig } from "../../src/agents/types.js";
 
 /* ------------------------------------------------------------------ */
 /*  Allowlist mode (tools: string[])                                  */
@@ -54,7 +30,7 @@ describe("resolveVisibleTools — allowlist mode", () => {
     expect(result).toEqual(["read", "bash", "edit"]);
   });
 
-  it("always excludes EXCLUDED_TOOL_NAMES", () => {
+  it("always excludes the Agent tool (no sub-subagent policy)", () => {
     const result = resolveVisibleTools({
       activeTools: ["read", "bash", "edit", "Agent"],
       tools: ["read", "bash", "edit", "Agent"],
@@ -71,6 +47,18 @@ describe("resolveVisibleTools — allowlist mode", () => {
       tools: ["Agent"],
     });
     expect(result).toEqual([]);
+  });
+  it("recognizes read, bash, edit, and write as built-ins without a not-found warning", () => {
+    const notify = vi.fn();
+    for (const tool of ["read", "bash", "edit", "write"]) {
+      const result = resolveVisibleTools({
+        activeTools: [tool],
+        tools: [tool],
+        notify,
+      });
+      expect(result).toEqual([tool]);
+      expect(notify).not.toHaveBeenCalled();
+    }
   });
 
   it("ext/* expands to all tools from extension", () => {
@@ -124,9 +112,38 @@ describe("resolveVisibleTools — allowlist mode", () => {
       notify,
     });
     expect(result).toEqual(["read"]);
-    expect(notify).toHaveBeenCalledWith(
-      expect.stringContaining('tool "foobar" not found in any loaded extension'),
-    );
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('tool "foobar" not found in any loaded extension'));
+  });
+
+  it("whitelists grep, find, or ls without warning (AC-4)", () => {
+    const notify = vi.fn();
+
+    const grepResult = resolveVisibleTools({
+      activeTools: ["read", "bash", "grep"],
+      tools: ["read", "grep"],
+      notify,
+    });
+    expect(grepResult).toContain("grep");
+    expect(grepResult).not.toContain("bash");
+    expect(notify).not.toHaveBeenCalledWith(expect.stringContaining('tool "grep" not found'));
+
+    const findResult = resolveVisibleTools({
+      activeTools: ["read", "bash", "find"],
+      tools: ["read", "find"],
+      notify,
+    });
+    expect(findResult).toContain("find");
+    expect(findResult).not.toContain("bash");
+    expect(notify).not.toHaveBeenCalledWith(expect.stringContaining('tool "find" not found'));
+
+    const lsResult = resolveVisibleTools({
+      activeTools: ["read", "bash", "ls"],
+      tools: ["read", "ls"],
+      notify,
+    });
+    expect(lsResult).toContain("ls");
+    expect(lsResult).not.toContain("bash");
+    expect(notify).not.toHaveBeenCalledWith(expect.stringContaining('tool "ls" not found'));
   });
 
   it("warns when extension is loaded but none of its tools are in tools", () => {
@@ -159,7 +176,6 @@ describe("resolveVisibleTools — allowlist mode", () => {
       extToolMap,
       notify,
     });
-    // Should NOT warn about tavily having no tools in tools (ext/* covers it)
     expect(notify).not.toHaveBeenCalled();
   });
 
@@ -198,7 +214,7 @@ describe("resolveVisibleTools — denylist mode", () => {
     expect(result).not.toContain("write");
   });
 
-  it("always excludes EXCLUDED_TOOL_NAMES", () => {
+  it("always excludes the Agent tool (no sub-subagent policy)", () => {
     const result = resolveVisibleTools({
       activeTools: ["read", "bash", "Agent"],
       tools: undefined,
@@ -249,7 +265,6 @@ describe("resolveVisibleTools — denylist mode", () => {
       tools: ["read", "bash"],
       excludeTools: ["write"],
     });
-    // tools whitelist wins — only read and bash
     expect(result).toEqual(["read", "bash"]);
   });
 
@@ -277,7 +292,7 @@ describe("resolveVisibleTools — denylist mode", () => {
 /* ------------------------------------------------------------------ */
 
 describe("resolveVisibleTools — tools: true/false/undefined", () => {
-  it("tools: true — all tools visible except EXCLUDED_TOOL_NAMES", () => {
+  it("tools: true — all tools visible except Agent", () => {
     const result = resolveVisibleTools({
       activeTools: ["read", "bash", "edit", "Agent"],
       tools: true,
@@ -372,7 +387,6 @@ describe("resolveVisibleTools — edge cases", () => {
 
 describe("getConfig — global implicit defaults", () => {
   beforeEach(() => {
-    // Register a test agent with skills: true and extensions: true
     const agents = new Map<string, AgentConfig>();
     agents.set("test-agent", {
       name: "test-agent",
@@ -391,6 +405,12 @@ describe("getConfig — global implicit defaults", () => {
       description: "Agent with explicit skills list",
       // extensions intentionally omitted — uses global default
       skills: ["tdd"],
+      systemPrompt: "test",
+    });
+    agents.set("explicit-tools", {
+      name: "explicit-tools",
+      description: "Agent with explicit tools",
+      registeredTools: ["read", "bash", "grep"],
       systemPrompt: "test",
     });
     agents.set("no-skills", {
@@ -453,5 +473,227 @@ describe("getConfig — global implicit defaults", () => {
     const result = getConfig("nonexistent", true, true);
     expect(result.skills).toBe(true);
     expect(result.extensions).toBe(true);
+  });
+
+  it("registeredTools passes the explicit value through when set", () => {
+    const result = getConfig("explicit-tools");
+    expect(result.registeredTools).toEqual(["read", "bash", "grep"]);
+  });
+
+  it("registeredTools stays absent when the config is silent — pi owns the fallback", () => {
+    const result = getConfig("implicit-agent");
+    expect(result.registeredTools).toBeUndefined();
+  });
+
+  it("unknown agent type leaves registeredTools absent — no hardcoded fallback", () => {
+    const result = getConfig("nonexistent");
+    expect(result.registeredTools).toBeUndefined();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  resolveSessionToolOptions                                         */
+/* ------------------------------------------------------------------ */
+
+describe("resolveSessionToolOptions", () => {
+  const extToolMap = new Map<string, string[]>([
+    ["tavily", ["web_search", "web_extract", "web_crawl"]],
+    ["exa", ["exa_search"]],
+  ]);
+
+  it("tools: false — empty registry gate in both implicit modes", () => {
+    expect(resolveSessionToolOptions({ tools: false, loadToolsImplicitly: true })).toEqual({ tools: [] });
+    expect(resolveSessionToolOptions({ tools: false, loadToolsImplicitly: false })).toEqual({ tools: [] });
+  });
+
+  it("tools: string[] — only whitelisted builtins and extension tools register (no leak)", () => {
+    const result = resolveSessionToolOptions({
+      tools: ["read", "tavily/*", "exa_search"],
+      extToolMap,
+      loadToolsImplicitly: true,
+    });
+    expect(result.tools).toEqual(
+      expect.arrayContaining(["read", "web_search", "web_extract", "web_crawl", "exa_search"]),
+    );
+    expect(result.tools).toHaveLength(5);
+    // Builtins not in the whitelist must NOT leak into the registry gate.
+    expect(result.tools).not.toContain("bash");
+    expect(result.tools).not.toContain("edit");
+    expect(result.noTools).toBeUndefined();
+  });
+
+  it("tools: string[] with ext/tool entry — expands to the bare tool name", () => {
+    const result = resolveSessionToolOptions({
+      tools: ["read", "tavily/web_search"],
+      extToolMap,
+      loadToolsImplicitly: true,
+    });
+    expect(result.tools).toContain("web_search");
+    expect(result.tools).not.toContain("web_extract");
+  });
+
+  it("tools: string[] with ext/* for an unloaded extension — resolves to nothing (silent)", () => {
+    const result = resolveSessionToolOptions({
+      tools: ["read", "ghost/*"],
+      extToolMap,
+      loadToolsImplicitly: true,
+    });
+    expect(result.tools).toEqual(["read"]);
+  });
+
+  it("excludes the Agent tool so it never enters the registry", () => {
+    const withAgent = new Map(extToolMap);
+    withAgent.set("subagents", ["Agent"]);
+    const result = resolveSessionToolOptions({
+      tools: true,
+      extToolMap: withAgent,
+      loadToolsImplicitly: true,
+    });
+    expect(result).toEqual({});
+  });
+
+  it("tools: string[] with no extToolMap — bare whitelisted builtins only", () => {
+    const result = resolveSessionToolOptions({
+      tools: ["read", "tavily/*"],
+      loadToolsImplicitly: true,
+    });
+    // No extToolMap means "tavily/*" can't expand; only the bare "read" registers.
+    expect(result.tools).toEqual(["read"]);
+  });
+
+  it("raw wildcard literals never reach pi as bogus allowedToolNames", () => {
+    const result = resolveSessionToolOptions({
+      tools: ["read", "tavily/*"],
+      extToolMap,
+      loadToolsImplicitly: true,
+    });
+    expect(result.tools).not.toContain("tavily/*");
+    expect(result.tools).toContain("web_search");
+  });
+
+  it("explicit registeredTools becomes the session gate (union with loaded extension tools)", () => {
+    const result = resolveSessionToolOptions({
+      registeredTools: ["read", "bash", "grep"],
+      extToolMap,
+      loadToolsImplicitly: true,
+    });
+    expect(result.tools).toEqual(expect.arrayContaining(["read", "bash", "grep", "web_search", "exa_search"]));
+    expect(result.noTools).toBeUndefined();
+  });
+
+  it("explicit registeredTools gates the same with implicit loading OFF", () => {
+    const result = resolveSessionToolOptions({
+      registeredTools: ["read", "bash"],
+      loadToolsImplicitly: false,
+    });
+    expect(result.tools).toEqual(["read", "bash"]);
+  });
+
+  it("explicit registeredTools excludes the Agent tool", () => {
+    const withAgent = new Map([["subagents", ["Agent"]]]);
+    const result = resolveSessionToolOptions({
+      registeredTools: ["read"],
+      extToolMap: withAgent,
+      loadToolsImplicitly: true,
+    });
+    expect(result.tools).toEqual(["read"]);
+  });
+
+  it("explicit registeredTools [] is a zero-tool gate, not a fallback trigger", () => {
+    expect(resolveSessionToolOptions({ registeredTools: [], loadToolsImplicitly: true })).toEqual({ tools: [] });
+    expect(resolveSessionToolOptions({ registeredTools: [], loadToolsImplicitly: false })).toEqual({ tools: [] });
+  });
+
+  it("no frontmatter tool fields + implicit ON — no override, pi applies defaultTools", () => {
+    expect(resolveSessionToolOptions({ loadToolsImplicitly: true })).toEqual({});
+    expect(resolveSessionToolOptions({ tools: undefined, extToolMap, loadToolsImplicitly: true })).toEqual({});
+  });
+
+  it("no frontmatter tool fields + implicit OFF — noTools: all", () => {
+    expect(resolveSessionToolOptions({ loadToolsImplicitly: false })).toEqual({ noTools: "all" });
+    expect(resolveSessionToolOptions({ tools: undefined, extToolMap, loadToolsImplicitly: false })).toEqual({
+      noTools: "all",
+    });
+  });
+
+  it("tools: true is explicit — pi's standard selection applies in both implicit modes", () => {
+    expect(resolveSessionToolOptions({ tools: true, loadToolsImplicitly: true })).toEqual({});
+    expect(resolveSessionToolOptions({ tools: true, loadToolsImplicitly: false })).toEqual({});
+  });
+
+  it("mutually exclusive: tools wins over registeredTools", () => {
+    const result = resolveSessionToolOptions({
+      registeredTools: ["read", "bash", "grep"],
+      tools: ["edit"],
+      loadToolsImplicitly: true,
+    });
+    expect(result.tools).toEqual(["edit"]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  ext/none — suppress warning without registering tools              */
+/* ------------------------------------------------------------------ */
+
+describe("ext/none — warning suppression", () => {
+  const extToolMap = new Map<string, string[]>([
+    ["tavily", ["web_search", "web_extract", "web_crawl"]],
+    ["exa", ["exa_search"]],
+  ]);
+
+  it("treats ext/none as a no-tool marker and suppresses only that extension's warning", () => {
+    const notify = vi.fn();
+    const result = resolveVisibleTools({
+      activeTools: ["read", "bash", "web_search", "none"],
+      tools: ["read", "tavily/none"],
+      extToolMap,
+      notify,
+    });
+    expect(result).toEqual(["read"]);
+    expect(notify).not.toHaveBeenCalledWith(
+      expect.stringContaining('extension "tavily" is loaded but none of its tools are in tools'),
+    );
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining('extension "exa" is loaded but none of its tools are in tools'),
+    );
+  });
+
+  it("multiple ext/none entries suppress warnings for each extension", () => {
+    const notify = vi.fn();
+    const result = resolveVisibleTools({
+      activeTools: ["read", "bash"],
+      tools: ["read", "tavily/none", "exa/none"],
+      extToolMap,
+      notify,
+    });
+    expect(result).toContain("read");
+    expect(notify).not.toHaveBeenCalledWith(
+      expect.stringContaining('extension "tavily" is loaded but none of its tools are in tools'),
+    );
+    expect(notify).not.toHaveBeenCalledWith(
+      expect.stringContaining('extension "exa" is loaded but none of its tools are in tools'),
+    );
+  });
+
+  it("ext/none combined with ext/* still works", () => {
+    const result = resolveVisibleTools({
+      activeTools: ["read", "web_search", "web_extract", "web_crawl"],
+      tools: ["read", "tavily/*", "exa/none"],
+      extToolMap,
+    });
+    expect(result).toContain("read");
+    expect(result).toContain("web_search");
+    expect(result).toContain("web_extract");
+    expect(result).toContain("web_crawl");
+  });
+
+  it("ext/none with the session gate does not leak 'none'", () => {
+    const result = resolveSessionToolOptions({
+      tools: ["read", "tavily/none"],
+      extToolMap,
+      loadToolsImplicitly: true,
+    });
+    expect(result.tools).toContain("read");
+    expect(result.tools).not.toContain("none");
   });
 });

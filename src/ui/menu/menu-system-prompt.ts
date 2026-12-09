@@ -2,22 +2,20 @@
  * menu-system-prompt.ts — System prompt settings menu concern.
  *
  * Uses SettingsList from @earendil-works/pi-tui via ctx.ui.custom.
- * SettingsList maintains internal cursor state, fixing the cursor-position
- * reset bug that occurred with ctx.ui.select.
  *
  * Exports:
- *   - showSystemPromptMenu: system prompt mode, create prompt file, include AGENTS.md
+ *   - showSystemPromptMenu: system prompt mode, AGENTS.md, skills, extensions, strict schema
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { SettingsList, type SettingItem } from "@earendil-works/pi-tui";
-import { buildSettingsListTheme } from "./helpers.js";
-import { SettingsListWrapper } from "./wrappers/settings-list.js";
-import type { SystemPromptMode } from "../../agents/types.js";
-import { getStore } from "../../shell.js";
-import { CUSTOM_PROMPT_PATH } from "../../config/config-io.js";
+import { buildSettingsListTheme } from "./helpers.ts";
+import { SettingsListWrapper } from "./wrappers/settings-list.ts";
+import type { SystemPromptMode } from "../../agents/types.ts";
+import { getStore } from "../../shell.ts";
+import { CUSTOM_PROMPT_PATH } from "../../config/config-io.ts";
 
 export async function showSystemPromptMenu(ctx: ExtensionCommandContext): Promise<void> {
   const store = getStore();
@@ -66,10 +64,19 @@ export async function showSystemPromptMenu(ctx: ExtensionCommandContext): Promis
         values: ["ON", "OFF"],
         description: "Give new agents all extensions when frontmatter omits the field.",
       },
+      {
+        id: "loadToolsImplicitly",
+        label: "Load tools implicitly",
+        currentValue: store.agent.loadToolsImplicitly ? "ON" : "OFF",
+        values: ["ON", "OFF"],
+        description:
+          "ON: pi applies its defaultTools setting to new agents. OFF: new agents start with no tools when frontmatter omits tool fields.",
+      },
     );
 
     return items;
   };
+
   let items = buildItems();
   let rebuild: ((newItems: SettingItem[]) => void) | null = null;
 
@@ -85,7 +92,11 @@ export async function showSystemPromptMenu(ctx: ExtensionCommandContext): Promis
       case "createPromptFile":
         try {
           fs.mkdirSync(path.dirname(CUSTOM_PROMPT_PATH), { recursive: true });
-          fs.writeFileSync(CUSTOM_PROMPT_PATH, "You are a Pi, an expert coding sub-agent.\nYou have been invoked to handle a specific task autonomously", "utf-8");
+          fs.writeFileSync(
+            CUSTOM_PROMPT_PATH,
+            "You are a Pi, an expert coding sub-agent.\nYou have been invoked to handle a specific task autonomously",
+            "utf-8",
+          );
           ctx.ui.notify(`Created prompt file: ${CUSTOM_PROMPT_PATH}`, "info");
         } catch (err: any) {
           ctx.ui.notify(`Failed to create prompt file: ${err.message}`, "error");
@@ -103,11 +114,22 @@ export async function showSystemPromptMenu(ctx: ExtensionCommandContext): Promis
         store.mutate.agent.setLoadExtensionsImplicitly(newValue === "ON");
         ctx.ui.notify(`Load extensions implicitly set to ${newValue}`, "info");
         break;
+      case "loadToolsImplicitly":
+        store.mutate.agent.setLoadToolsImplicitly(newValue === "ON");
+        ctx.ui.notify(`Load tools implicitly set to ${newValue}`, "info");
+        break;
     }
   };
 
   await ctx.ui.custom((_tui, theme, _kb, done) => {
     const settingsList = new SettingsList(items, 10, buildSettingsListTheme(theme), onChange, () => done(undefined));
-    return new SettingsListWrapper(settingsList, { title: "System Prompt", theme, onCancel: () => done(undefined), onRebuild: (r) => { rebuild = r; } });
+    return new SettingsListWrapper(settingsList, {
+      title: "System Prompt",
+      theme,
+      onCancel: () => done(undefined),
+      onRebuild: (r) => {
+        rebuild = r;
+      },
+    });
   });
 }

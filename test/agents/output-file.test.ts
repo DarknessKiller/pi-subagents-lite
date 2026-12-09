@@ -5,9 +5,10 @@
  * functions (createOutputFilePath, writeInitialEntry, streamToOutputFile).
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vite-plus/test";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { createMockSession, tempDirFixture } from "../fixtures.ts";
+import { createMockSession, tempDirFixture } from "../fixtures.js";
+import { asAgentSession } from "../pi-boundaries.js";
 import {
   createOutputFilePath,
   writeInitialEntry,
@@ -21,9 +22,7 @@ const fixture = tempDirFixture();
 beforeEach(() => fixture.setup());
 afterEach(() => fixture.teardown());
 
-// ------------------------------------------------------------------
-// createOutputFilePath
-// ------------------------------------------------------------------
+// --- createOutputFilePath ---
 
 describe("createOutputFilePath", () => {
   it("returns <baseDir>/<agentId>.log", () => {
@@ -44,16 +43,9 @@ describe("createOutputFilePath", () => {
     const dir = fixture.getDir();
     expect(createOutputFilePath("same-id", dir)).toBe(createOutputFilePath("same-id", dir));
   });
-
-  it("defaults to /tmp/pi-agent-outputs when baseDir is omitted", () => {
-    expect(createOutputFilePath("test")).toBe("/tmp/pi-agent-outputs/test.log");
-  });
 });
 
-// ------------------------------------------------------------------
-// writeInitialEntry
-// ------------------------------------------------------------------
-
+// --- writeInitialEntry ---
 describe("writeInitialEntry", () => {
   it("writes a [USER] line with ISO timestamp and prompt text", () => {
     const dir = fixture.getDir();
@@ -67,13 +59,20 @@ describe("writeInitialEntry", () => {
   });
 });
 
-// ------------------------------------------------------------------
-// streamToOutputFile
-// ------------------------------------------------------------------
+// --- streamToOutputFile ---
+
+/** A feed message the output streamer reads: role plus opaque content blob. */
+interface FeedMessage {
+  role: string;
+  content: string | ReadonlyArray<Record<string, unknown>>;
+  toolName?: string;
+  isError?: boolean;
+  timestamp?: number;
+}
 
 describe("streamToOutputFile", () => {
-  function setupSession(messages: any[]) {
-    const session = createMockSession() as any;
+  function setupSession(messages: FeedMessage[]) {
+    const session = asAgentSession(createMockSession());
     Object.defineProperty(session, "messages", { get: () => messages, configurable: true });
     return session;
   }
@@ -101,7 +100,10 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "check imports" },
-      { role: "assistant", content: [{ type: "toolCall", id: "call_123", name: "grep", arguments: { pattern: "import", path: "./src" } }] },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call_123", name: "grep", arguments: { pattern: "import", path: "./src" } }],
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -120,7 +122,6 @@ describe("streamToOutputFile", () => {
       turnCount: 3,
       toolUseCount: 5,
       totalTokens: 12400,
-      cost: 0.024,
     });
     cleanup();
 
@@ -129,23 +130,24 @@ describe("streamToOutputFile", () => {
     expect(lastLine).toContain("3 turns");
     expect(lastLine).toContain("5 tool uses");
     expect(lastLine).toContain("12.4k tokens");
-    expect(lastLine).toContain("$0.024");
+    expect(lastLine).not.toContain("$");
   });
 
-  it("formats cost as $X.XXX with three decimal places", () => {
+  it("does not include cost in DONE line", () => {
     const dir = fixture.getDir();
     const path = createOutputFilePath(testAgentId, dir);
-    writeInitialEntry(path, "check cost format");
+    writeInitialEntry(path, "check no cost");
 
     const session = setupSession([]);
     const cleanup = streamToOutputFile(session, path, {
-      turnCount: 2, toolUseCount: 3, totalTokens: 15000, cost: 0.123456,
+      turnCount: 2,
+      toolUseCount: 3,
+      totalTokens: 15000,
     });
     cleanup();
 
     const lastLine = readFileSync(path, "utf-8").trim().split("\n").at(-1)!;
-    expect(lastLine).toContain("$0.123");
-    expect(lastLine).not.toContain("$0.123456");
+    expect(lastLine).not.toContain("$");
   });
 
   it("appends [ASSISTANT] lines for text messages", () => {
@@ -221,6 +223,93 @@ describe("streamToOutputFile", () => {
     expect(session._getListeners().length).toBe(0);
   });
 
+  // Compaction handling
+
+  it("flushes unwritten messages on compaction_start", () => {
+    const dir = fixture.getDir();
+    const path = createOutputFilePath(testAgentId, dir);
+    writeInitialEntry(path, "test");
+
+    const session = setupSession([
+      { role: "user", content: "test" },
+      { role: "assistant", content: [{ type: "text", text: "message 1" }] },
+      { role: "assistant", content: [{ type: "text", text: "message 2" }] },
+    ]);
+    const cleanup = streamToOutputFile(session, path);
+
+    // Don't fire turn_end - messages 1 and 2 are unwritten
+    // Fire compaction_start - should flush unwritten messages
+    session._fireCompactionStart("threshold");
+
+    const content = readFileSync(path, "utf-8");
+    expect(content).toContain("message 1");
+    expect(content).toContain("message 2");
+    cleanup();
+  });
+
+  it("re-anchors writtenCount after successful compaction", async () => {
+    const dir = fixture.getDir();
+    const path = createOutputFilePath(testAgentId, dir);
+    writeInitialEntry(path, "test");
+
+    const session = setupSession([
+      { role: "user", content: "test" },
+      { role: "assistant", content: [{ type: "text", text: "pre-compaction message" }] },
+    ]);
+    const cleanup = streamToOutputFile(session, path);
+
+    session._fireTurnEnd();
+
+    // Simulate compaction by replacing messages with shorter array
+    const compactedMessages = [
+      { role: "user", content: "test" },
+      { role: "assistant", content: [{ type: "text", text: "summary" }] },
+      { role: "assistant", content: [{ type: "text", text: "post-compaction message" }] },
+    ];
+    Object.defineProperty(session, "messages", { get: () => compactedMessages, configurable: true });
+
+    session._fireCompactionEnd({
+      reason: "threshold",
+      aborted: false,
+      result: { tokensBefore: 10000, tokensAfter: 2000 },
+    });
+
+    // Wait for microtask to complete (re-anchoring writtenCount)
+    await new Promise<void>((resolve) => queueMicrotask(() => resolve()));
+
+    // Fire turn_end to trigger flush of post-compaction message
+    session._fireTurnEnd();
+
+    const content = readFileSync(path, "utf-8");
+    expect(content).toContain("pre-compaction message");
+    expect(content).toContain("summary");
+    expect(content).toContain("post-compaction message");
+    cleanup();
+  });
+
+  it("does not re-anchor on aborted compaction", () => {
+    const dir = fixture.getDir();
+    const path = createOutputFilePath(testAgentId, dir);
+    writeInitialEntry(path, "test");
+
+    const session = setupSession([
+      { role: "user", content: "test" },
+      { role: "assistant", content: [{ type: "text", text: "pre-compaction message" }] },
+    ]);
+    const cleanup = streamToOutputFile(session, path);
+
+    session._fireTurnEnd();
+
+    // Simulate compaction (aborted - messages shouldn't change)
+    session._fireCompactionEnd({ reason: "threshold", aborted: true, result: undefined });
+
+    // Fire turn_end - should not crash or skip messages
+    session._fireTurnEnd();
+
+    const content = readFileSync(path, "utf-8");
+    expect(content).toContain("pre-compaction message");
+    cleanup();
+  });
   // Tool argument summarization
 
   it("summarizes write tool with path and content size", () => {
@@ -230,7 +319,12 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "create file" },
-      { role: "assistant", content: [{ type: "toolCall", name: "write", arguments: { file_path: "/tmp/test.txt", content: "hello world\nline2" } }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", name: "write", arguments: { path: "/tmp/test.txt", content: "hello world\nline2" } },
+        ],
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -246,7 +340,22 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "edit file" },
-      { role: "assistant", content: [{ type: "toolCall", name: "edit", arguments: { path: "src/file.ts", edits: [{ oldText: "foo", newText: "bar" }, { oldText: "x", newText: "y" }] } }] },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            name: "edit",
+            arguments: {
+              path: "src/file.ts",
+              edits: [
+                { oldText: "foo", newText: "bar" },
+                { oldText: "x", newText: "y" },
+              ],
+            },
+          },
+        ],
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -278,7 +387,10 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "run heredoc" },
-      { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: "cat <<EOF\nline1\nline2\nEOF" } }] },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", name: "bash", arguments: { command: "cat <<EOF\nline1\nline2\nEOF" } }],
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -294,7 +406,7 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "long command" },
-      { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: "a".repeat(150) } }] },
+      { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: "a".repeat(400) } }] },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -312,7 +424,10 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "search with rg" },
-      { role: "assistant", content: [{ type: "toolCall", name: "rg", arguments: { pattern: "function", path: "./src" } }] },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", name: "rg", arguments: { pattern: "function", path: "./src" } }],
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -329,7 +444,10 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "custom tool" },
-      { role: "assistant", content: [{ type: "toolCall", name: "customTool", arguments: { key1: "value1", key2: "value2" } }] },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", name: "customTool", arguments: { key1: "value1", key2: "value2" } }],
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -347,7 +465,13 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "run read" },
-      { role: "toolResult", toolName: "read", content: [{ type: "text", text: "file content here" }], isError: false, timestamp: Date.now() },
+      {
+        role: "toolResult",
+        toolName: "read",
+        content: [{ type: "text", text: "file content here" }],
+        isError: false,
+        timestamp: Date.now(),
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -365,7 +489,13 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "big output" },
-      { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "x".repeat(600) }], isError: false, timestamp: Date.now() },
+      {
+        role: "toolResult",
+        toolName: "bash",
+        content: [{ type: "text", text: "x".repeat(600) }],
+        isError: false,
+        timestamp: Date.now(),
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -384,7 +514,13 @@ describe("streamToOutputFile", () => {
     const exactContent = "y".repeat(500);
     const session = setupSession([
       { role: "user", content: "exactly 500" },
-      { role: "toolResult", toolName: "read", content: [{ type: "text", text: exactContent }], isError: false, timestamp: Date.now() },
+      {
+        role: "toolResult",
+        toolName: "read",
+        content: [{ type: "text", text: exactContent }],
+        isError: false,
+        timestamp: Date.now(),
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -400,7 +536,13 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "501 chars" },
-      { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "z".repeat(501) }], isError: false, timestamp: Date.now() },
+      {
+        role: "toolResult",
+        toolName: "bash",
+        content: [{ type: "text", text: "z".repeat(501) }],
+        isError: false,
+        timestamp: Date.now(),
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -416,7 +558,13 @@ describe("streamToOutputFile", () => {
 
     const session = setupSession([
       { role: "user", content: "empty result" },
-      { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "   " }], isError: false, timestamp: Date.now() },
+      {
+        role: "toolResult",
+        toolName: "bash",
+        content: [{ type: "text", text: "   " }],
+        isError: false,
+        timestamp: Date.now(),
+      },
     ]);
     const cleanup = streamToOutputFile(session, path);
     session._fireTurnEnd();
@@ -426,9 +574,7 @@ describe("streamToOutputFile", () => {
   });
 });
 
-// ------------------------------------------------------------------
-// AgentOutputLog
-// ------------------------------------------------------------------
+// --- AgentOutputLog ---
 
 describe("AgentOutputLog", () => {
   it("creates the output file path and writes initial [USER] entry", () => {
@@ -438,15 +584,10 @@ describe("AgentOutputLog", () => {
     expect(readFileSync(log.path, "utf-8")).toMatch(/\[USER\]\s+explore auth/);
   });
 
-  it("uses default baseDir when omitted", () => {
-    const log = new AgentOutputLog(testAgentId, "test prompt");
-    expect(log.path).toBe(`/tmp/pi-agent-outputs/${testAgentId}.log`);
-  });
-
   it("subscribes to session events on attach", () => {
     const dir = fixture.getDir();
     const log = new AgentOutputLog(testAgentId, "test", dir);
-    const session = createMockSession() as any;
+    const session = asAgentSession(createMockSession());
     log.attach(session);
     expect(session.subscribe).toHaveBeenCalledTimes(1);
   });
@@ -454,7 +595,7 @@ describe("AgentOutputLog", () => {
   it("streams messages on turn_end events", () => {
     const dir = fixture.getDir();
     const log = new AgentOutputLog(testAgentId, "test", dir);
-    const session = createMockSession() as any;
+    const session = asAgentSession(createMockSession());
     Object.defineProperty(session, "messages", {
       get: () => [
         { role: "user", content: "test" },
@@ -473,21 +614,21 @@ describe("AgentOutputLog", () => {
   it("writes DONE line with final stats on finalize", () => {
     const dir = fixture.getDir();
     const log = new AgentOutputLog(testAgentId, "test", dir);
-    const session = createMockSession() as any;
+    const session = asAgentSession(createMockSession());
     Object.defineProperty(session, "messages", { get: () => [], configurable: true });
     log.attach(session);
-    log.finalize({ turnCount: 3, toolUseCount: 5, totalTokens: 12400, cost: 0.024 });
+    log.finalize({ turnCount: 3, toolUseCount: 5, totalTokens: 12400 });
 
     const lastLine = readFileSync(log.path, "utf-8").trim().split("\n").at(-1)!;
     expect(lastLine).toMatch(/\[DONE\]/);
     expect(lastLine).toContain("3 turns");
-    expect(lastLine).toContain("$0.024");
+    expect(lastLine).not.toContain("$");
   });
 
   it("flushes remaining messages before writing DONE", () => {
     const dir = fixture.getDir();
     const log = new AgentOutputLog(testAgentId, "test", dir);
-    const session = createMockSession() as any;
+    const session = asAgentSession(createMockSession());
     Object.defineProperty(session, "messages", {
       get: () => [
         { role: "user", content: "test" },
@@ -496,7 +637,7 @@ describe("AgentOutputLog", () => {
       configurable: true,
     });
     log.attach(session);
-    log.finalize({ turnCount: 1, toolUseCount: 0, totalTokens: 500, cost: 0 });
+    log.finalize({ turnCount: 1, toolUseCount: 0, totalTokens: 500 });
 
     const content = readFileSync(log.path, "utf-8");
     expect(content).toContain("Final answer.");
@@ -506,24 +647,23 @@ describe("AgentOutputLog", () => {
   it("resumes logging without replaying existing messages", () => {
     const dir = fixture.getDir();
     const log = new AgentOutputLog(testAgentId, "test", dir);
-    const session = createMockSession() as any;
-    const messages: any[] = [
+    const session = createMockSession();
+    session.messages = [
       { role: "user", content: "test" },
       { role: "assistant", content: [{ type: "text", text: "First answer." }] },
     ];
-    Object.defineProperty(session, "messages", { get: () => messages, configurable: true });
 
-    log.attach(session);
+    log.attach(asAgentSession(session));
     session._fireTurnEnd();
-    log.finalize({ turnCount: 1, toolUseCount: 0, totalTokens: 100, cost: 0 });
+    log.finalize({ turnCount: 1, toolUseCount: 0, totalTokens: 100 });
 
-    log.resume(session);
-    messages.push(
+    log.resume(asAgentSession(session));
+    session.messages.push(
       { role: "user", content: "continue" },
       { role: "assistant", content: [{ type: "text", text: "Second answer." }] },
     );
     session._fireTurnEnd();
-    log.finalize({ turnCount: 2, toolUseCount: 0, totalTokens: 200, cost: 0 });
+    log.finalize({ turnCount: 2, toolUseCount: 0, totalTokens: 200 });
 
     const content = readFileSync(log.path, "utf-8");
     expect(content.match(/First answer\./g)).toHaveLength(1);
@@ -535,17 +675,17 @@ describe("AgentOutputLog", () => {
   it("unsubscribes from session on finalize", () => {
     const dir = fixture.getDir();
     const log = new AgentOutputLog(testAgentId, "test", dir);
-    const session = createMockSession() as any;
+    const session = asAgentSession(createMockSession());
     Object.defineProperty(session, "messages", { get: () => [], configurable: true });
     log.attach(session);
-    log.finalize({ turnCount: 0, toolUseCount: 0, totalTokens: 0, cost: 0 });
+    log.finalize({ turnCount: 0, toolUseCount: 0, totalTokens: 0 });
     expect(session._getListeners().length).toBe(0);
   });
 
   it("does not throw when finalize is called without attach", () => {
     const dir = fixture.getDir();
     const log = new AgentOutputLog(testAgentId, "test", dir);
-    expect(() => log.finalize({ turnCount: 0, toolUseCount: 0, totalTokens: 0, cost: 0 })).not.toThrow();
+    expect(() => log.finalize({ turnCount: 0, toolUseCount: 0, totalTokens: 0 })).not.toThrow();
   });
 
   it("exposes the output file path as a readonly property", () => {

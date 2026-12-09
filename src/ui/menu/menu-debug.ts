@@ -14,11 +14,36 @@
  */
 
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { SettingsManager, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { SelectList, type SelectItem } from "@earendil-works/pi-tui";
-import { getAgentConfig, getAvailableTypes, getAllTypes } from "../../agents/agent-types.js";
-import { buildSelectListTheme } from "./helpers.js";
-import { SettingsListWrapper } from "./wrappers/settings-list.js";
-import { getPiInstance } from "../../shell.js";
+import { getAgentConfig, getAvailableTypes, getAllTypes } from "../../agents/agent-types.ts";
+import type { AgentConfig } from "../../agents/types.ts";
+import { buildSelectListTheme } from "./helpers.ts";
+import { SettingsListWrapper } from "./wrappers/settings-list.ts";
+import { getPiInstance, getStore } from "../../shell.ts";
+import { handleRestartLastAgents } from "../../agents/restart-last-agents.ts";
+
+/** pi's DEFAULT_TOOL_NAMES fallback when defaultTools is unconfigured (unexported; pinned by the contract suite). */
+const PI_DEFAULT_ACTIVE_TOOLS = ["read", "bash", "edit", "write"];
+
+/** Render a tool set; the zero-tool state is explicit, not a glitch. */
+function formatTools(tools: string[]): string {
+  return tools.length > 0 ? tools.join(", ") : "(none)";
+}
+
+/**
+ * The tool set an agent starts with: explicit frontmatter registeredTools,
+ * else the delegated child's active set — pi's resolved defaultTools for the
+ * menu's cwd, or pi's own fallback when defaultTools is unconfigured. Implicit
+ * OFF starts tool-less. One SettingsManager per action, with default trust
+ * (matching the spawn default when projectTrusted is unset).
+ */
+function displayToolsFor(cwd: string, config: AgentConfig): string {
+  if (config.registeredTools) return formatTools(config.registeredTools);
+  if (!getStore().agent.loadToolsImplicitly) return "(none)";
+  const defaultTools = SettingsManager.create(cwd, getAgentDir()).getDefaultTools();
+  return formatTools(defaultTools ?? PI_DEFAULT_ACTIVE_TOOLS);
+}
 
 async function showAgentTypes(ctx: ExtensionCommandContext): Promise<void> {
   const types = getAllTypes();
@@ -33,9 +58,7 @@ async function showAgentTypes(ctx: ExtensionCommandContext): Promise<void> {
     if (!cfg) continue;
     const hidden = cfg.hidden === true ? " [HIDDEN]" : "";
     const model = cfg.model ? `  Model: ${cfg.model}` : "";
-    const tools = cfg.registeredTools
-      ? `  Tools: ${cfg.registeredTools.join(", ")}`
-      : "  Tools: all built-in tools";
+    const tools = `  Tools: ${displayToolsFor(ctx.cwd, cfg)}`;
     const source = cfg.source ? `  Source: ${cfg.source}` : "";
     lines.push(`  ${name}${hidden}`);
     lines.push(`    ${cfg.description}`);
@@ -51,7 +74,6 @@ async function showAgentTypes(ctx: ExtensionCommandContext): Promise<void> {
 async function handleAgentBriefing(ctx: ExtensionCommandContext): Promise<void> {
   const types = getAvailableTypes();
   const agents = types.map((t) => ({ name: t, config: getAgentConfig(t) }));
-
   const lines: string[] = [
     "# Agent Types and Capabilities\n",
     "The following agent types are available. Use the `agent` parameter to select one.\n",
@@ -63,9 +85,8 @@ async function handleAgentBriefing(ctx: ExtensionCommandContext): Promise<void> 
     lines.push(config.description);
     lines.push("");
 
-    if (config.registeredTools) {
-      lines.push(`**Tools:** ${config.registeredTools.join(", ")}`);
-    }
+    // Always present: the effective set, whether explicit or delegated to pi.
+    lines.push(`**Tools:** ${displayToolsFor(ctx.cwd, config)}`);
     if (config.model) {
       lines.push(`**Default model:** ${config.model}`);
     }
@@ -82,10 +103,16 @@ async function handleAgentBriefing(ctx: ExtensionCommandContext): Promise<void> 
   lines.push("| `prompt` | The task for the agent (required) |");
   lines.push("| `description` | One-line summary of what the agent should do (required) |");
   lines.push("| `agent` | Which agent type to use (default: general-purpose) |");
-  lines.push("| `model` | Optional model override. Forms: bare id (`grok-4.5`), `provider/id` (`cpa-responses/grok-4.5`), or with thinking shorthand (`grok-4.5:low`). Bare id must exactly match an available model id. Default: configured override or parent model. |");
-  lines.push("| `thinking` | Optional thinking mode override (e.g., `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Also accepted via `model` as `id:thinking`. |");
-  lines.push("| `run_in_background` | When `true`, result is auto-delivered — do NOT poll, sleep, or timeout-wait. Parent task advances automatically on completion. |");
-  lines.push("| `worktree_path` | Optional path to a git worktree of the parent's repo. See below for details. |");
+  lines.push(
+    "| `model` | Optional model override. Forms: bare id (`grok-4.5`), `provider/id` (`cpa-responses/grok-4.5`), or with thinking shorthand (`grok-4.5:low`). Bare id must exactly match an available model id. Default: configured override or parent model. |",
+  );
+  lines.push(
+    "| `thinking` | Optional thinking mode override (e.g., `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Also accepted via `model` as `id:thinking`. |",
+  );
+  lines.push(
+    "| `run_in_background` | When `true`, result is auto-delivered — do NOT poll, sleep, or timeout-wait. Parent task advances automatically on completion. |",
+  );
+  lines.push("| `worktree_path` | Optional path inside any git repository on disk. See below for details. |");
   lines.push("");
 
   // Usage guidelines
@@ -96,22 +123,62 @@ async function handleAgentBriefing(ctx: ExtensionCommandContext): Promise<void> 
   lines.push("  → When a subagent finishes, a notification arrives and the parent task advances automatically");
   lines.push("");
   lines.push("## `worktree_path` Parameter\n");
-  lines.push("Use `worktree_path` to run a subagent in a different git worktree of the parent's repository.");
+  lines.push(
+    "Use `worktree_path` to run a subagent in a directory inside any git repository on disk: a worktree of the parent's repo, its main checkout, or a different repo entirely.",
+  );
   lines.push("");
   lines.push("- **Optional.** Omit to run the subagent in the parent's working directory (default behavior).");
-  lines.push("- **Must be a path** inside a git worktree of the parent's repo, including the main checkout. Not a different repo, not a non-git directory.");
+  lines.push("- **Must be a path** inside a git repository (any repo on disk). Not a non-git directory.");
   lines.push("- **Relative paths** are resolved against the parent's working directory.");
-  lines.push("- **On failure** the validator returns a specific reason (e.g., 'not a worktree of the parent's repository', 'path does not exist') — use this to self-correct.");
-  lines.push("- **Agent type discovery:** The worktree's `.pi/agents/` directory is scanned for agent types when this param is set, so worktree-local types become available to that spawn.");
+  lines.push(
+    "- **On failure** the validator returns a specific reason (e.g., 'not inside a git repository', 'path does not exist') — use this to self-correct.",
+  );
+  lines.push(
+    "- **Agent type discovery:** The target's `.pi/agents/` directory is scanned for agent types when this param is set, so repo-local types become available to that spawn.",
+  );
+  lines.push(
+    "- **Cross-repo trust:** a target in a different git repo is gated by pi's trust framework. An untrusted target still spawns, but its project resources (.pi/ settings, extensions, skills, prompts, themes, system prompt files, .agents/skills) are ignored and its `.pi/agents` types are not discovered.",
+  );
   getPiInstance().sendUserMessage(lines.join("\n"));
   ctx.ui.notify("Agent briefing sent to LLM", "info");
+}
+
+async function handleRestartLastAgentsMenu(ctx: ExtensionCommandContext): Promise<void> {
+  const { restarted, skipped } = await handleRestartLastAgents(ctx);
+
+  if (restarted.length === 0 && skipped.length === 0) {
+    ctx.ui.notify("No recent Agent tool calls found in session history.", "info");
+    return;
+  }
+
+  const lines: string[] = [];
+  if (restarted.length > 0) {
+    lines.push(`Restarted ${restarted.length} agent(s):`);
+    for (const r of restarted) lines.push(`  • ${r}`);
+  }
+  if (skipped.length > 0) {
+    if (lines.length > 0) lines.push("");
+    lines.push(`Skipped ${skipped.length} agent(s):`);
+    for (const s of skipped) lines.push(`  • ${s}`);
+  }
+
+  ctx.ui.notify(lines.join("\n"), "info");
 }
 
 export async function showDebugMenu(ctx: ExtensionCommandContext): Promise<void> {
   await ctx.ui.custom((_tui, theme, _kb, done) => {
     const items: SelectItem[] = [
       { value: "agent-types", label: "Agent types", description: "List available agent types and their configs" },
-      { value: "agent-briefing", label: "Agent briefing", description: "Send agent types/capabilities info to LLM (Optional, if having issues)" },
+      {
+        value: "agent-briefing",
+        label: "Agent briefing",
+        description: "Send agent types/capabilities info to LLM (Optional, if having issues)",
+      },
+      {
+        value: "restart-last-agents",
+        label: "Restart last agents",
+        description: "Replay the most recent Agent tool calls from session history",
+      },
     ];
 
     const selectList = new SelectList(items, 10, buildSelectListTheme(theme));
@@ -120,6 +187,8 @@ export async function showDebugMenu(ctx: ExtensionCommandContext): Promise<void>
         await showAgentTypes(ctx);
       } else if (item.value === "agent-briefing") {
         await handleAgentBriefing(ctx);
+      } else if (item.value === "restart-last-agents") {
+        await handleRestartLastAgentsMenu(ctx);
       }
     };
     return new SettingsListWrapper(selectList, { title: "Debug", theme, onCancel: () => done(undefined) });

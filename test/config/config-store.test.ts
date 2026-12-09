@@ -1,86 +1,19 @@
 /**
- * config-store.test.ts — Tests the ConfigStore interface directly.
+ * config-store.test.ts — ConfigStore core semantics.
  *
- * Interface is the test surface: in-memory ConfigIO, stub widget/manager.
- * No state.ts / config-io / config-mutator mocking — the store owns its state.
+ * Interface is the test surface: in-memory ConfigIO, stub widget/manager
+ * (shared helpers in config-store-helpers.ts). The effective config resolves
+ * session → project → global → defaults, and mutations write only the
+ * targeted layer (ADR-0008). Session-only state and concurrency-layer
+ * targeting live in config-store-session.test.ts and
+ * config-store-concurrency.test.ts; widget-facing settings in
+ * config-store-widget-sync.test.ts.
  */
 
-import { describe, it, expect } from "vitest";
-import { ConfigStore, type ConfigIO } from "../../src/config/config-store.ts";
-import type { AgentWidget } from "../../src/ui/agent-widget.ts";
-import type { AgentManager } from "../../src/agents/agent-manager.ts";
-import type { SubagentsConfig } from "../../src/models/model-precedence.ts";
-
-function defaultConfig(): SubagentsConfig {
-  // Matches the defaults merged by loadConfig when no config file exists
-  return {
-    agent: {
-      default: null,
-      forceBackground: false,
-      graceTurns: 6,
-      widgetMaxLines: 12,
-      widgetDescLengthFull: 50,
-      widgetDescLengthCompact: 30,
-      widgetCompact: false,
-      widgetShortcut: false,
-      systemPromptMode: "replace",
-      includeContextFiles: true,
-      disableDefaultAgents: false,
-      showTools: true,
-      showTurns: true,
-      showInput: true,
-      showOutput: true,
-      showContext: true,
-      showCost: false,
-      showTime: true,
-    },
-    concurrency: { default: 4 },
-  };
-}
-
-/** In-memory ConfigIO. Merges initial config with defaults (matches loadConfig behavior). */
-function memIO(initial: Partial<SubagentsConfig> = defaultConfig()): { io: ConfigIO; saves: SubagentsConfig[]; current: () => SubagentsConfig } {
-  // Merge with defaults like loadConfig does
-  const merged: SubagentsConfig = {
-    agent: { ...(defaultConfig().agent), ...(initial.agent ?? {}) },
-    concurrency: { default: 4, ...(initial.concurrency ?? {}) },
-  };
-  let cur = structuredClone(merged);
-  const saves: SubagentsConfig[] = [];
-  return {
-    io: {
-      load: () => structuredClone(cur),
-      save: (c) => {
-        cur = structuredClone(c);
-        saves.push(structuredClone(c));
-      },
-    },
-    saves,
-    current: () => cur,
-  };
-}
-
-function widgetStub(): { w: AgentWidget; calls: string[] } {
-  const calls: string[] = [];
-  const w = {
-    setShowCost: (e: boolean) => calls.push(`setShowCost:${e}`),
-    setForceCompact: (e: boolean) => calls.push(`setForceCompact:${e}`),
-    setWidgetShortcut: (e: boolean) => calls.push(`setWidgetShortcut:${e}`),
-    setMaxLines: (n: number) => calls.push(`setMaxLines:${n}`),
-    setMaxLinesCompact: (n: number) => calls.push(`setMaxLinesCompact:${n}`),
-    setDescLengthFull: (n: number) => calls.push(`setDescLengthFull:${n}`),
-    setDescLengthCompact: (n: number) => calls.push(`setDescLengthCompact:${n}`),
-    setCompactMode: (c: boolean) => calls.push(`setCompactMode:${c}`),
-    setStatsVisibility: (v: any) => calls.push(`setStatsVisibility:${JSON.stringify(v)}`),
-  };
-  return { w: w as unknown as AgentWidget, calls };
-}
-
-function managerStub(): { m: AgentManager; concurrencies: unknown[] } {
-  const concurrencies: unknown[] = [];
-  const m = { setConcurrency: (c: unknown) => concurrencies.push(c) };
-  return { m: m as unknown as AgentManager, concurrencies };
-}
+import { describe, it, expect, vi } from "vite-plus/test";
+import { ConfigStore } from "../../src/config/config-store.js";
+import type { ConfigIO } from "../../src/config/config-store.js";
+import { memIO, minimalIO, widgetStub, managerStub, statsVisibilityPayloads } from "./config-store-helpers.js";
 
 /* ------------------------------------------------------------------ */
 /*  Reads & defaults                                                   */
@@ -88,22 +21,50 @@ function managerStub(): { m: AgentManager; concurrencies: unknown[] } {
 
 describe("ConfigStore reads", () => {
   it("bakes in scalar defaults when fields are absent", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false }, concurrency: { default: 4 } });
-    const store = new ConfigStore(io);
+    // The loaded layers carry no values, so the assertions below pin the
+    // defaults merge — deleting a default must fail this test.
+    const store = new ConfigStore(minimalIO());
     expect(store.agent.graceTurns).toBe(6);
     expect(store.agent.showCost).toBe(false);
     expect(store.agent.forceBackground).toBe(false);
-    expect(store.agent.widgetMaxLines).toBe(12);
-    expect(store.agent.widgetMaxLinesCompact).toBe(6);
     expect(store.agent.widgetCompact).toBe(false);
+    expect(store.agent.showCompletionCards).toBe(true);
     expect(store.agent.widgetShortcut).toBe(false);
     expect(store.agent.defaultModel).toBeNull();
+    expect(store.agent.finishedRetentionMinutes).toBe(1);
+    expect(store.agent.toolTimeoutMinutes).toBe(45);
+    expect(store.agent.idleTimeoutMinutes).toBe(45);
+    expect(store.agent.showAgentColors).toBe(true);
+  });
+
+  it("derives widgetMaxLinesCompact from widgetMaxLines when absent", () => {
+    // widgetMaxLines itself is guaranteed by the defaults merge; the store
+    // only defaults the derived compact variant.
+    const io: ConfigIO = {
+      load: () => ({ global: { agent: { widgetMaxLines: 12 } }, project: null, projectStatus: "untrusted" }),
+      saveGlobal: () => {},
+      saveProject: () => {},
+    };
+    const store = new ConfigStore(io);
+    expect(store.agent.widgetMaxLines).toBe(12);
+    expect(store.agent.widgetMaxLinesCompact).toBe(6);
   });
 
   it("returns configured values when present", () => {
     const { io } = memIO({
-      agent: { default: "config/default", forceBackground: true, graceTurns: 9, showCost: true, widgetMaxLines: 20, widgetMaxLinesCompact: 7, widgetCompact: true, widgetShortcut: true },
-      concurrency: { default: 2 },
+      global: {
+        agent: {
+          default: "config/default",
+          forceBackground: true,
+          graceTurns: 9,
+          showCost: true,
+          widgetMaxLines: 20,
+          widgetMaxLinesCompact: 7,
+          widgetCompact: true,
+          widgetShortcut: true,
+        },
+        concurrency: { default: 2 },
+      },
     });
     const store = new ConfigStore(io);
     expect(store.agent.graceTurns).toBe(9);
@@ -113,11 +74,455 @@ describe("ConfigStore reads", () => {
     expect(store.concurrency.default).toBe(2);
     expect(store.agent.defaultModel).toBe("config/default");
   });
+});
 
-  it("concurrency providers/models default to {}", () => {
-    const store = new ConfigStore(memIO().io);
-    expect(store.concurrency.providers).toEqual({});
-    expect(store.concurrency.models).toEqual({});
+/* ------------------------------------------------------------------ */
+/*  Override layers                                                    */
+/* ------------------------------------------------------------------ */
+
+describe("ConfigStore override layers", () => {
+  it("effective agent merges project over global per key; project non-model keys are ignored", () => {
+    const { io } = memIO({
+      global: { agent: { default: "g/default", Explore: "g/explore", graceTurns: 5 } },
+      project: { agent: { default: "p/default", graceTurns: 9 } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    expect(store.agent.defaultModel).toBe("p/default");
+    // graceTurns is not a project-allowed key: ignored in the merge.
+    expect(store.agent.graceTurns).toBe(5);
+    expect(store.agentConfigSnapshot().Explore).toBe("g/explore");
+  });
+
+  it("concurrency getter merges project over global per entry", () => {
+    const { io } = memIO({
+      global: { concurrency: { default: 2, providers: { a: 1, b: 2 }, models: { m: 1 } } },
+      project: { concurrency: { default: 8, providers: { b: 9 } } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    expect(store.concurrency.default).toBe(8);
+    expect(store.concurrency.providers).toEqual({ a: 1, b: 9 });
+    expect(store.concurrency.models).toEqual({ m: 1 });
+  });
+
+  it("projectTargetOffered follows the project layer status", () => {
+    expect(new ConfigStore(memIO().io).projectTargetOffered).toBe(false);
+    expect(new ConfigStore(memIO({ projectStatus: "absent" }).io).projectTargetOffered).toBe(true);
+    expect(new ConfigStore(memIO({ project: {}, projectStatus: "loaded" }).io).projectTargetOffered).toBe(true);
+    expect(new ConfigStore(memIO({ projectStatus: "malformed" }).io).projectTargetOffered).toBe(false);
+  });
+
+  it("an empty project layer is inert: effective config equals global-only", () => {
+    const base = { global: { agent: { default: "g" }, concurrency: { default: 2 } } };
+    const withEmpty = new ConfigStore(memIO({ ...base, project: {}, projectStatus: "loaded" }).io);
+    const without = new ConfigStore(memIO({ ...base, project: null, projectStatus: "absent" }).io);
+    expect(withEmpty.agent.defaultModel).toBe("g");
+    expect(withEmpty.concurrency.default).toBe(2);
+    expect(withEmpty.agentConfigSnapshot()).toEqual(without.agentConfigSnapshot());
+    expect(withEmpty.concurrency).toEqual(without.concurrency);
+  });
+
+  it("exposes layer membership for provenance tags", () => {
+    const { io } = memIO({
+      global: { agent: { default: "g" } },
+      project: { agent: { Explore: "p" } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.session.setOverride("general", "s");
+    expect(store.hasGlobalModelKey("default")).toBe(true);
+    expect(store.hasGlobalModelKey("Explore")).toBe(false);
+    expect(store.hasProjectModelKey("Explore")).toBe(true);
+    expect(store.hasProjectModelKey("default")).toBe(false);
+    expect(store.projectConcurrency).toEqual({});
+    expect(store.sessionConcurrency).toEqual({});
+  });
+
+  it("reports per-level model settings (model family or per-type key) for clear availability", () => {
+    const { io } = memIO({
+      global: { agent: { default: "g", Explore: "g/explore", graceTurns: 5 } },
+      project: { agent: { defaultThinking: "low" } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    // No session overrides yet.
+    expect(store.hasSessionModelSettings).toBe(false);
+    // Global: default + per-type keys (graceTurns is not a model key).
+    expect(store.hasGlobalModelSettings).toBe(true);
+    // Project: defaultThinking is a model-family key, so clear-all applies to it.
+    expect(store.hasProjectModelSettings).toBe(true);
+
+    store.mutate.session.setOverride("default", "s/default");
+    expect(store.hasSessionModelSettings).toBe(true);
+    store.mutate.session.clearOverride("default");
+    store.mutate.session.setOverride("Explore", "s/explore");
+    expect(store.hasSessionModelSettings).toBe(true);
+    store.mutate.session.clearOverride("Explore");
+    expect(store.hasSessionModelSettings).toBe(false);
+
+    store.mutate.agent.clearAllModelOverrides("global");
+    expect(store.hasGlobalModelSettings).toBe(false);
+    store.mutate.agent.setModelOverride("Explore", "g/explore", "project");
+    expect(store.hasProjectModelSettings).toBe(true);
+  });
+
+  it("hasGlobalModelSettings is false for an empty global layer", () => {
+    const store = new ConfigStore(minimalIO());
+    expect(store.hasGlobalModelSettings).toBe(false);
+    expect(store.hasProjectModelSettings).toBe(false);
+  });
+
+  it("a project mutation writes only the project layer and overrides the global value", () => {
+    const { io, saves, global } = memIO({
+      global: { agent: { default: "g/default" } },
+      project: { agent: {} },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.agent.setDefaultModel("p/default", "project");
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("project");
+    expect(saves[0].config).toEqual({ agent: { default: "p/default" } });
+    expect(global()).toEqual({ agent: { default: "g/default" } });
+    expect(store.agent.defaultModel).toBe("p/default");
+  });
+
+  it("global writes leave the project file untouched and never carry merged or default values", () => {
+    const { io, saves, project } = memIO({
+      global: { agent: { graceTurns: 5 } },
+      project: { agent: { default: "p" } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.agent.setModelOverride("Explore", "g/explore");
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("global");
+    expect(saves[0].config).toEqual({ agent: { graceTurns: 5, Explore: "g/explore" } });
+    // No baked defaults, no project keys: the merged config is never written.
+    expect("widgetMaxLines" in saves[0].config.agent!).toBe(false);
+    expect("default" in saves[0].config.agent!).toBe(false);
+    expect(project()).toEqual({ agent: { default: "p" } });
+  });
+
+  it("non-model setters always write the global layer", () => {
+    const { io, saves, project } = memIO({
+      global: {},
+      project: { agent: {} },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.agent.setGraceTurns(9);
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("global");
+    expect(project()).toEqual({ agent: {} });
+  });
+
+  it("clearing a project model key deletes it and the global value applies again", () => {
+    const { io, saves } = memIO({
+      global: { agent: { default: "g", Explore: "g/explore" } },
+      project: { agent: { Explore: "p/explore" } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearModelOverride("Explore", "project");
+    expect(saves[saves.length - 1].layer).toBe("project");
+    expect(saves[saves.length - 1].config).toEqual({ agent: {} });
+    expect(store.agentConfigSnapshot().Explore).toBe("g/explore");
+  });
+
+  it("clearModelOverride at session clears only the session layer", () => {
+    const { io, saves } = memIO({
+      global: { agent: { Explore: "g/explore" } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.session.setOverride("Explore", "s/explore");
+    store.mutate.agent.clearModelOverride("Explore", "session");
+    expect(store.sessionModelOverride("Explore")).toBeNull();
+    expect(store.agentConfigSnapshot().Explore).toBe("g/explore");
+    expect(saves).toHaveLength(0);
+  });
+
+  it("clearModelOverride at all levels clears session, global and project", () => {
+    const { io, saves } = memIO({
+      global: { agent: { Explore: "g/explore" } },
+      project: { agent: { Explore: "p/explore" } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.session.setOverride("Explore", "s/explore");
+    store.mutate.agent.clearModelOverride("Explore", "all");
+    expect(store.sessionModelOverride("Explore")).toBeNull();
+    expect(store.agentConfigSnapshot().Explore).toBeUndefined();
+    expect(saves).toHaveLength(2);
+    expect(saves[0].layer).toBe("global");
+    expect(saves[1].layer).toBe("project");
+    expect(saves[0].config.agent).toEqual({});
+    expect(saves[1].config.agent).toEqual({});
+  });
+
+  it("mutating the project layer without a trusted project is refused with a warning", () => {
+    const { io, saves } = memIO({ projectStatus: "untrusted" });
+    const store = new ConfigStore(io);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      store.mutate.agent.setDefaultModel("x", "project");
+      store.mutate.concurrency.setDefault(8, "project");
+      expect(saves).toHaveLength(0);
+      expect(store.agent.defaultModel).toBeNull();
+      expect(store.concurrency.default).toBe(4);
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("mutating the project layer when the file is malformed is refused; nothing is saved", () => {
+    const { io, saves } = memIO({ projectStatus: "malformed" });
+    const store = new ConfigStore(io);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      store.mutate.agent.setDefaultModel("x", "project");
+      expect(saves).toHaveLength(0);
+      expect(store.agent.defaultModel).toBeNull();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("the first project write in a trusted project without a file creates the layer", () => {
+    const { io, saves, project } = memIO({ projectStatus: "absent" });
+    const store = new ConfigStore(io);
+    store.mutate.agent.setModelOverride("Explore", "p/explore", "project");
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("project");
+    expect(project()).toEqual({ agent: { Explore: "p/explore" } });
+    expect(store.agentConfigSnapshot().Explore).toBe("p/explore");
+  });
+
+  it("setDefaultModel at session sets the session default without persisting", () => {
+    const { io, saves } = memIO();
+    const store = new ConfigStore(io);
+    store.mutate.agent.setDefaultModel("s/default", "session");
+    expect(store.sessionDefaultModel).toBe("s/default");
+    expect(store.modelFor("Explore", "parent")).toBe("s/default");
+    expect(saves).toHaveLength(0);
+  });
+
+  it("setDefaultThinking and setDefaultMaxTurns write to the project layer when targeted", () => {
+    const { io, saves } = memIO({ project: { agent: {} }, projectStatus: "loaded" });
+    const store = new ConfigStore(io);
+    store.mutate.agent.setDefaultThinking("high", "project");
+    store.mutate.agent.setDefaultMaxTurns(30, "project");
+    expect(store.agent.defaultThinking).toBe("high");
+    expect(store.agent.defaultMaxTurns).toBe(30);
+    expect(saves).toHaveLength(2);
+    expect(saves[1].layer).toBe("project");
+    expect(saves[1].config.agent).toEqual({ defaultThinking: "high", defaultMaxTurns: 30 });
+
+    store.mutate.agent.setDefaultThinking(undefined, "project");
+    store.mutate.agent.setDefaultMaxTurns(undefined, "project");
+    expect(saves[saves.length - 1].config.agent).toEqual({});
+    expect(store.agent.defaultThinking).toBeUndefined();
+    expect(store.agent.defaultMaxTurns).toBeUndefined();
+  });
+
+  it("clearDefaultMaxTurns at project deletes only the project key", () => {
+    const { io, saves } = memIO({
+      global: { agent: { defaultMaxTurns: 50 } },
+      project: { agent: { defaultMaxTurns: 30 } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearDefaultMaxTurns("project");
+    expect(store.agent.defaultMaxTurns).toBe(50); // falls through to global
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("project");
+    expect(saves[0].config.agent).toEqual({});
+  });
+
+  it("clearDefaultMaxTurns at all levels clears global and project", () => {
+    const { io, saves } = memIO({
+      global: { agent: { defaultMaxTurns: 50 } },
+      project: { agent: { defaultMaxTurns: 30 } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearDefaultMaxTurns("all");
+    expect(store.agent.defaultMaxTurns).toBeUndefined();
+    expect(saves).toHaveLength(2);
+    expect(saves[0].layer).toBe("global");
+    expect(saves[1].layer).toBe("project");
+  });
+
+  it("clearDefaultMaxTurns at all levels skips the project layer when it is not offered", () => {
+    const { io, saves } = memIO({ global: { agent: { defaultMaxTurns: 50 } } });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearDefaultMaxTurns("all");
+    expect(store.agent.defaultMaxTurns).toBeUndefined();
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("global");
+  });
+
+  it("clearAllModelOverrides at project clears model keys and preserves unknown keys", () => {
+    const { io, saves } = memIO({
+      global: { agent: { default: "g", defaultThinking: "high", Explore: "g/explore" } },
+      project: { agent: { default: "p", defaultThinking: "low", Explore: "p/explore", graceTurns: 9 } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearAllModelOverrides("project");
+    expect(saves[0].layer).toBe("project");
+    expect(saves[0].config).toEqual({ agent: { graceTurns: 9 } });
+    expect(store.agent.defaultModel).toBe("g");
+    expect(store.agent.defaultThinking).toBe("high");
+    expect(store.agentConfigSnapshot().Explore).toBe("g/explore");
+  });
+
+  it("clearAllModelOverrides at all levels clears session, global and project model keys", () => {
+    const { io, saves } = memIO({
+      global: { agent: { default: "g", Explore: "g/explore", graceTurns: 7 } },
+      project: { agent: { default: "p" } },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.session.setOverride("Explore", "s/explore");
+    store.mutate.agent.clearAllModelOverrides("all");
+    expect(store.sessionModelOverride("Explore")).toBeNull();
+    expect(store.agentConfigSnapshot().default).toBeNull(); // falls through to built-in
+    expect(store.agentConfigSnapshot().Explore).toBeUndefined();
+    expect(store.agentConfigSnapshot().graceTurns).toBe(7);
+    expect(saves).toHaveLength(2);
+    expect(saves[0].config.agent).toEqual({ graceTurns: 7 });
+    expect(saves[1].config.agent).toEqual({});
+  });
+
+  // Endpoint configuration is not model state: clear-all reaches layer.agent and nothing else, so a
+  // saved Workflow section - the flip, names, URLs, keys and the default - comes back out of every
+  // level intact.
+  const WORKFLOWS_GLOBAL = {
+    enabled: true,
+    endpoints: { "anagen-x.local": { url: "http://localhost:4001", apiKey: "global-key" } },
+    defaultEndpoint: "anagen-x.local",
+  };
+  const WORKFLOWS_PROJECT = { endpoints: { "anagen-x.local": { url: "http://localhost:4101" } } };
+  // The project URL wins over the global one, the global key and default are inherited (ADR-0008).
+  const WORKFLOWS_EFFECTIVE = {
+    enabled: true,
+    endpoints: { "anagen-x.local": { url: "http://localhost:4101", apiKey: "global-key" } },
+    defaultEndpoint: "anagen-x.local",
+  };
+
+  it("clearAllModelOverrides at global clears global model keys and keeps both Workflow layers", () => {
+    const { io, saves, global, project } = memIO({
+      global: { agent: { default: "g/default", Explore: "g/explore", graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL },
+      project: { agent: { default: "p/default" }, workflows: WORKFLOWS_PROJECT },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+
+    store.mutate.agent.clearAllModelOverrides("global");
+
+    expect(saves).toEqual([{ layer: "global", config: { agent: { graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL } }]);
+    expect(global()).toEqual({ agent: { graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL });
+    expect(project()).toEqual({ agent: { default: "p/default" }, workflows: WORKFLOWS_PROJECT });
+    expect(store.workflows).toEqual(WORKFLOWS_EFFECTIVE);
+    expect(store.hasGlobalModelSettings).toBe(false);
+    expect(store.agentConfigSnapshot().default).toBe("p/default");
+    expect(store.agentConfigSnapshot().Explore).toBeUndefined();
+    expect(store.agentConfigSnapshot().graceTurns).toBe(7);
+  });
+
+  it("clearAllModelOverrides at project clears project model keys and keeps both Workflow layers", () => {
+    const { io, saves, global } = memIO({
+      global: { agent: { default: "g/default", Explore: "g/explore", graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL },
+      project: { agent: { default: "p/default" }, workflows: WORKFLOWS_PROJECT },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+
+    store.mutate.agent.clearAllModelOverrides("project");
+
+    expect(saves).toEqual([{ layer: "project", config: { agent: {}, workflows: WORKFLOWS_PROJECT } }]);
+    expect(global()).toEqual({
+      agent: { default: "g/default", Explore: "g/explore", graceTurns: 7 },
+      workflows: WORKFLOWS_GLOBAL,
+    });
+    expect(store.workflows).toEqual(WORKFLOWS_EFFECTIVE);
+    expect(store.hasProjectModelSettings).toBe(false);
+    expect(store.agentConfigSnapshot().default).toBe("g/default");
+    expect(store.agentConfigSnapshot().Explore).toBe("g/explore");
+  });
+
+  it("clearAllModelOverrides at all levels clears every model key and keeps both Workflow layers", () => {
+    const { io, saves, global, project } = memIO({
+      global: { agent: { default: "g/default", Explore: "g/explore", graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL },
+      project: { agent: { default: "p/default" }, workflows: WORKFLOWS_PROJECT },
+      projectStatus: "loaded",
+    });
+    const store = new ConfigStore(io);
+    store.mutate.session.setOverride("Explore", "s/explore");
+
+    store.mutate.agent.clearAllModelOverrides("all");
+
+    expect(saves).toEqual([
+      { layer: "global", config: { agent: { graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL } },
+      { layer: "project", config: { agent: {}, workflows: WORKFLOWS_PROJECT } },
+    ]);
+    expect(global()).toEqual({ agent: { graceTurns: 7 }, workflows: WORKFLOWS_GLOBAL });
+    expect(project()).toEqual({ agent: {}, workflows: WORKFLOWS_PROJECT });
+    expect(store.workflows).toEqual(WORKFLOWS_EFFECTIVE);
+    expect(store.sessionModelOverride("Explore")).toBeNull();
+    expect(store.agentConfigSnapshot().default).toBeNull();
+    expect(store.agentConfigSnapshot().Explore).toBeUndefined();
+    expect(store.agentConfigSnapshot().graceTurns).toBe(7);
+  });
+
+  it("clear-all at all levels skips the project layer when it is not offered", () => {
+    const { io, saves } = memIO({ global: { agent: { Explore: "g/explore" } } });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearAllModelOverrides("all");
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("global");
+  });
+
+  it("clear-all at all levels in a trusted project without a file creates no project file", () => {
+    const { io, saves, project } = memIO({ global: { agent: { Explore: "g" } }, projectStatus: "absent" });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearAllModelOverrides("all");
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("global");
+    expect(project()).toBeNull();
+  });
+
+  it("clearModelOverride at all levels with no project file clears only global", () => {
+    const { io, saves, project } = memIO({ global: { agent: { Explore: "g" } }, projectStatus: "absent" });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearModelOverride("Explore", "all");
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("global");
+    expect(project()).toBeNull();
+  });
+
+  it("clearDefaultMaxTurns at all levels with no project file clears only global", () => {
+    const { io, saves, project } = memIO({ global: { agent: { defaultMaxTurns: 50 } }, projectStatus: "absent" });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearDefaultMaxTurns("all");
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("global");
+    expect(project()).toBeNull();
+  });
+
+  it("clear-all at all levels after a project set still clears the layer created this session", () => {
+    const { io, saves, project } = memIO({ global: { agent: { Explore: "g" } }, projectStatus: "absent" });
+    const store = new ConfigStore(io);
+    store.mutate.agent.setModelOverride("Explore", "p/explore", "project");
+    store.mutate.agent.clearAllModelOverrides("all");
+    expect(saves).toHaveLength(3);
+    expect(saves[2].layer).toBe("project");
+    expect(saves[2].config).toEqual({ agent: {} });
+    expect(project()).toEqual({ agent: {} });
   });
 });
 
@@ -127,15 +532,23 @@ describe("ConfigStore reads", () => {
 
 describe("ConfigStore model resolution", () => {
   it("session per-type override wins", () => {
-    const { io } = memIO({ agent: { default: "config/default", forceBackground: false, Explore: "config/explore" }, concurrency: { default: 4 } });
+    const { io } = memIO({
+      global: {
+        agent: { default: "config/default", forceBackground: false, Explore: "config/explore" },
+        concurrency: { default: 4 },
+      },
+    });
     const store = new ConfigStore(io);
     store.mutate.session.setOverride("Explore", "session/explore");
     expect(store.modelFor("Explore", "parent", { model: "frontmatter" })).toBe("session/explore");
   });
 
-  it("falls through config -> frontmatter -> parent", () => {
-    const { io } = memIO({ agent: { default: "config/default", forceBackground: false }, concurrency: { default: 4 } });
+  it("config default beats the frontmatter model; frontmatter applies without it", () => {
+    const { io } = memIO({
+      global: { agent: { default: "config/default", forceBackground: false }, concurrency: { default: 4 } },
+    });
     const store = new ConfigStore(io);
+    // The config default sits above the frontmatter model in the chain.
     expect(store.modelFor("Explore", "parent", { model: "frontmatter" })).toBe("config/default");
     expect(store.modelFor("Explore", "parent")).toBe("config/default");
   });
@@ -147,7 +560,7 @@ describe("ConfigStore model resolution", () => {
 });
 
 /* ------------------------------------------------------------------ */
-/*  Persisted mutations — behavioral tests                              */
+/*  Persisted mutations — behavioral tests                             */
 /* ------------------------------------------------------------------ */
 
 describe("ConfigStore persisted mutations", () => {
@@ -162,9 +575,12 @@ describe("ConfigStore persisted mutations", () => {
     store.mutate.agent.setShowCost(true);
     expect(store.agent.showCost).toBe(true);
     expect(saves).toHaveLength(1);
-    expect(saves[0].agent.showCost).toBe(true);
+    expect(saves[0].config.agent!.showCost).toBe(true);
     expect(calls).toContain("setShowCost:true");
-    expect(calls.some(c => c.startsWith("setStatsVisibility:" ))).toBe(true);
+    const payloads = statsVisibilityPayloads(calls);
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0].showCost).toBe(true);
+    expect(payloads[0].showTools).toBe(false);
   });
 
   it("setWidgetMaxLines derives compact when unset and syncs the widget", () => {
@@ -175,14 +591,16 @@ describe("ConfigStore persisted mutations", () => {
     calls.length = 0;
 
     store.mutate.widget.setMaxLines(20);
-    expect(saves[0].agent.widgetMaxLines).toBe(20);
-    expect(saves[0].agent.widgetMaxLinesCompact).toBe(10);
+    expect(saves[0].config.agent!.widgetMaxLines).toBe(20);
+    expect(saves[0].config.agent!.widgetMaxLinesCompact).toBe(10);
     expect(calls).toContain("setMaxLines:20");
     expect(calls).toContain("setMaxLinesCompact:10");
   });
 
   it("setMaxLines does not overwrite an explicitly-set compact value", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, widgetMaxLinesCompact: 3 }, concurrency: { default: 4 } });
+    const { io } = memIO({
+      global: { agent: { widgetMaxLinesCompact: 3 } },
+    });
     const store = new ConfigStore(io);
     store.mutate.widget.setMaxLines(20);
     expect(store.agentConfigSnapshot().widgetMaxLinesCompact).toBe(3);
@@ -199,6 +617,16 @@ describe("ConfigStore persisted mutations", () => {
     expect(calls).toContain("setForceCompact:true");
   });
 
+  it("setShowCompletionCards persists", () => {
+    const { io, saves } = memIO();
+    const store = new ConfigStore(io);
+
+    store.mutate.widget.setShowCompletionCards(false);
+
+    expect(store.agent.showCompletionCards).toBe(false);
+    expect(saves[0].config.agent!.showCompletionCards).toBe(false);
+  });
+
   it("setShortcut persists but does not sync widget", () => {
     const { io, saves } = memIO();
     const { w, calls } = widgetStub();
@@ -206,7 +634,7 @@ describe("ConfigStore persisted mutations", () => {
     store.setDeps({ widget: w });
     calls.length = 0;
     store.mutate.widget.setShortcut(true);
-    expect(saves[0].agent.widgetShortcut).toBe(true);
+    expect(saves[0].config.agent!.widgetShortcut).toBe(true);
     expect(calls.some((c) => c.startsWith("setWidgetShortcut"))).toBe(false);
   });
 
@@ -229,7 +657,12 @@ describe("ConfigStore persisted mutations", () => {
   });
 
   it("removeProvider / removeModel delete and re-sync", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false }, concurrency: { default: 4, providers: { llamacpp: 2 }, models: { "a/b": 1 } } });
+    const { io } = memIO({
+      global: {
+        agent: { default: null, forceBackground: false },
+        concurrency: { default: 4, providers: { llamacpp: 2 }, models: { "a/b": 1 } },
+      },
+    });
     const { m } = managerStub();
     const store = new ConfigStore(io);
     store.setDeps({ manager: m });
@@ -239,22 +672,78 @@ describe("ConfigStore persisted mutations", () => {
     expect(store.concurrency.models).toEqual({});
   });
 
-  it("resetConcurrency restores defaults and re-syncs", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false }, concurrency: { default: 4, providers: { x: 1 } } });
+  it("setFinishedRetentionMinutes persists the value and syncs the widget", () => {
+    const { io, saves } = memIO();
+    const { w, calls } = widgetStub();
     const store = new ConfigStore(io);
-    store.mutate.concurrency.reset();
-    expect(store.concurrency.default).toBe(4);
-    expect(store.concurrency.providers).toEqual({});
+    store.setDeps({ widget: w });
+
+    store.mutate.agent.setFinishedRetentionMinutes(15);
+    expect(store.agent.finishedRetentionMinutes).toBe(15);
+    expect(saves).toHaveLength(1);
+    expect(saves[0].config.agent!.finishedRetentionMinutes).toBe(15);
+    // Pushed to the widget so the window applies on the next render without restart.
+    expect(calls).toContain("setFinishedRetentionMinutes:15");
+  });
+
+  it("setFinishedRetentionMinutes clamps to minimum 1", () => {
+    const { io, saves } = memIO();
+    const store = new ConfigStore(io);
+
+    store.mutate.agent.setFinishedRetentionMinutes(0);
+    expect(store.agent.finishedRetentionMinutes).toBeCloseTo(1 / 60, 5);
+    expect(saves[0].config.agent!.finishedRetentionMinutes).toBeCloseTo(1 / 60, 5);
+  });
+
+  it("clamps a hand-edited finishedRetentionMinutes of 0 or negative at load", () => {
+    // The setter clamps, but a hand-edited config flows through the load path
+    // unclamped: 0 would hide every finished row in the widget (0 is not a valid window).
+    for (const edited of [0, -5]) {
+      const { io } = memIO({ global: { agent: { finishedRetentionMinutes: edited } } });
+      const { w, calls } = widgetStub();
+      const store = new ConfigStore(io);
+      store.setDeps({ widget: w });
+
+      expect(store.agent.finishedRetentionMinutes).toBeCloseTo(1 / 60, 5);
+      // The widget receives the clamped window, not the degenerate value.
+      expect(calls).toContain(`setFinishedRetentionMinutes:${1 / 60}`);
+    }
+  });
+
+  it("setToolTimeoutMinutes and setIdleTimeoutMinutes persist and clamp to 0", () => {
+    const { io, saves, global } = memIO();
+    const store = new ConfigStore(io);
+
+    store.mutate.agent.setToolTimeoutMinutes(30);
+    expect(store.agent.toolTimeoutMinutes).toBe(30);
+    expect(saves).toHaveLength(1);
+    expect(global().agent!.toolTimeoutMinutes).toBe(30);
+
+    store.mutate.agent.setIdleTimeoutMinutes(60);
+    expect(store.agent.idleTimeoutMinutes).toBe(60);
+    expect(global().agent!.idleTimeoutMinutes).toBe(60);
+    expect(saves).toHaveLength(2);
+
+    // 0 is the documented "disable" value and must survive (not clamp to 1).
+    store.mutate.agent.setToolTimeoutMinutes(0);
+    expect(store.agent.toolTimeoutMinutes).toBe(0);
+    expect(global().agent!.toolTimeoutMinutes).toBe(0);
+
+    // Negative values clamp to 0 (disabled), never negative.
+    store.mutate.agent.setIdleTimeoutMinutes(-5);
+    expect(store.agent.idleTimeoutMinutes).toBe(0);
   });
 });
 
 /* ------------------------------------------------------------------ */
-/*  Model-override clearing                                             */
+/*  Model-override clearing                                            */
 /* ------------------------------------------------------------------ */
 
 describe("ConfigStore model-override clearing", () => {
   it("clearModelOverride removes a single per-type override", () => {
-    const { io, saves } = memIO({ agent: { default: null, forceBackground: false, Explore: "m1", general: "m2" }, concurrency: { default: 4 } });
+    const { io, saves } = memIO({
+      global: { agent: { default: null, forceBackground: false, Explore: "m1", general: "m2" } },
+    });
     const store = new ConfigStore(io);
     store.mutate.agent.clearModelOverride("Explore");
     expect(store.agentConfigSnapshot().Explore).toBeUndefined();
@@ -262,130 +751,51 @@ describe("ConfigStore model-override clearing", () => {
     expect(saves).toHaveLength(1);
   });
 
-  it("clearAllModelOverrides preserves non-model settings, drops per-type overrides", () => {
+  it("clearAllModelOverrides clears the model family and per-type overrides, preserving non-model settings", () => {
     const { io } = memIO({
-      agent: { default: "keep-default", forceBackground: true, graceTurns: 7, showCost: true, widgetMaxLines: 14, Explore: "m1", general: "m2" },
-      concurrency: { default: 4 },
+      global: {
+        agent: {
+          default: "keep-default",
+          forceBackground: true,
+          graceTurns: 7,
+          showCost: true,
+          widgetMaxLines: 14,
+          showCompletionCards: true,
+          defaultThinking: "high",
+          defaultMaxTurns: 30,
+          Explore: "m1",
+          general: "m2",
+        },
+        concurrency: { default: 4 },
+      },
     });
     const store = new ConfigStore(io);
     store.mutate.agent.clearAllModelOverrides();
     const snap = store.agentConfigSnapshot();
     expect(snap.Explore).toBeUndefined();
     expect(snap.general).toBeUndefined();
-    expect(snap.default).toBe("keep-default");
+    // The model family clears too: default falls through to the built-in null,
+    // thinking/max turns to undefined.
+    expect(snap.default).toBeNull();
+    expect(snap.defaultThinking).toBeUndefined();
+    expect(snap.defaultMaxTurns).toBeUndefined();
     expect(snap.forceBackground).toBe(true);
     expect(snap.graceTurns).toBe(7);
     expect(snap.showCost).toBe(true);
     expect(snap.widgetMaxLines).toBe(14);
+    expect(snap.showCompletionCards).toBe(true);
   });
-});
 
-/* ------------------------------------------------------------------ */
-/*  Session showCost override                                           */
-/* ------------------------------------------------------------------ */
-
-describe("ConfigStore session showCost override", () => {
-  it("session setShowCost overrides config value", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, showCost: false }, concurrency: { default: 4 } });
+  it("clearAllModelOverrides at session resets only the session layer", () => {
+    const { io, saves } = memIO({
+      global: { agent: { Explore: "g/explore" } },
+    });
     const store = new ConfigStore(io);
-    expect(store.agent.showCost).toBe(false);
-    store.mutate.session.setShowCost(true);
-    expect(store.agent.showCost).toBe(true);
-  });
-
-  it("session setShowCost is not persisted", () => {
-    const { io, saves } = memIO();
-    const store = new ConfigStore(io);
-    saves.length = 0;
-    store.mutate.session.setShowCost(true);
-    expect(saves).toHaveLength(0);
-    expect(store.agent.showCost).toBe(true);
-  });
-
-  it("session clearShowCost reverts to config value", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, showCost: false }, concurrency: { default: 4 } });
-    const store = new ConfigStore(io);
-    store.mutate.session.setShowCost(true);
-    expect(store.agent.showCost).toBe(true);
-    store.mutate.session.clearShowCost();
-    expect(store.agent.showCost).toBe(false);
-  });
-
-  it("session setShowCost syncs to widget", () => {
-    const { io } = memIO();
-    const { w, calls } = widgetStub();
-    const store = new ConfigStore(io);
-    store.setDeps({ widget: w });
-    calls.length = 0;
-    store.mutate.session.setShowCost(true);
-    expect(calls).toContain("setShowCost:true");
-    expect(calls.some(c => c.startsWith("setStatsVisibility:" ))).toBe(true);
-  });
-
-  it("session clearShowCost syncs config value to widget", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, showCost: true }, concurrency: { default: 4 } });
-    const { w, calls } = widgetStub();
-    const store = new ConfigStore(io);
-    store.setDeps({ widget: w });
-    calls.length = 0;
-    store.mutate.session.setShowCost(false);
-    expect(calls).toContain("setShowCost:false");
-    expect(calls.some(c => c.startsWith("setStatsVisibility:" ))).toBe(true);
-    calls.length = 0;
-    store.mutate.session.clearShowCost();
-    expect(calls).toContain("setShowCost:true");
-    expect(calls.some(c => c.startsWith("setStatsVisibility:" ))).toBe(true);
-  });
-
-  it("reload clears session showCost override", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, showCost: false }, concurrency: { default: 4 } });
-    const store = new ConfigStore(io);
-    store.mutate.session.setShowCost(true);
-    expect(store.agent.showCost).toBe(true);
-    store.reload();
-    expect(store.agent.showCost).toBe(false);
-  });
-
-  it("hasSessionShowCost reflects session state", () => {
-    const { io } = memIO();
-    const store = new ConfigStore(io);
-    expect(store.hasSessionShowCost).toBe(false);
-    store.mutate.session.setShowCost(true);
-    expect(store.hasSessionShowCost).toBe(true);
-    store.mutate.session.clearShowCost();
-    expect(store.hasSessionShowCost).toBe(false);
-  });
-});
-
-/* ------------------------------------------------------------------ */
-/*  Session overrides                                                   */
-/* ------------------------------------------------------------------ */
-
-describe("ConfigStore session overrides", () => {
-  it("are not persisted", () => {
-    const { io, saves } = memIO();
-    const store = new ConfigStore(io);
-    saves.length = 0;
-    store.mutate.session.setOverride("Explore", "session/model");
-    store.mutate.session.clearOverride("Explore");
-    store.mutate.session.clearAll();
-    expect(saves).toHaveLength(0);
-  });
-
-  it("are readable and affect modelFor", () => {
-    const store = new ConfigStore(memIO().io);
-    store.mutate.session.setOverride("Explore", "session/explore");
-    expect(store.sessionModelOverride("Explore")).toBe("session/explore");
-    expect(store.modelFor("Explore", "parent")).toBe("session/explore");
-  });
-
-  it("clearAll resets to { default: null }", () => {
-    const store = new ConfigStore(memIO().io);
-    store.mutate.session.setOverride("Explore", "x");
-    store.mutate.session.setOverride("default", "y");
-    store.mutate.session.clearAll();
+    store.mutate.session.setOverride("Explore", "s/explore");
+    store.mutate.agent.clearAllModelOverrides("session");
     expect(store.sessionModelOverride("Explore")).toBeNull();
-    expect(store.sessionDefaultModel).toBeNull();
+    expect(store.agentConfigSnapshot().Explore).toBe("g/explore");
+    expect(saves).toHaveLength(0);
   });
 });
 
@@ -395,15 +805,16 @@ describe("ConfigStore session overrides", () => {
 
 describe("ConfigStore agent properties", () => {
   it("boolean properties default correctly", () => {
-    const store = new ConfigStore(memIO().io);
+    const store = new ConfigStore(minimalIO());
     expect(store.agent.includeContextFiles).toBe(true);
     expect(store.agent.loadSkillsImplicitly).toBe(true);
     expect(store.agent.loadExtensionsImplicitly).toBe(true);
+    expect(store.agent.loadToolsImplicitly).toBe(true);
     expect(store.agent.disableDefaultAgents).toBe(false);
   });
 
   it("string property defaults to 'replace'", () => {
-    const store = new ConfigStore(memIO().io);
+    const store = new ConfigStore(minimalIO());
     expect(store.agent.systemPromptMode).toBe("replace");
   });
 
@@ -413,26 +824,33 @@ describe("ConfigStore agent properties", () => {
     expect(store.agent.defaultMaxTurns).toBeUndefined();
   });
 
-  it("widgetDescLength defaults: full=50, compact=30", () => {
-    const store = new ConfigStore(memIO().io);
-    expect(store.agent.widgetDescLengthFull).toBe(50);
-    expect(store.agent.widgetDescLengthCompact).toBe(30);
-  });
-
   it("configured values override defaults", () => {
     const { io } = memIO({
-      agent: { default: null, forceBackground: false, includeContextFiles: false, systemPromptMode: "custom", defaultThinking: "high", defaultMaxTurns: 50, widgetDescLengthFull: 80, widgetDescLengthCompact: 20, loadSkillsImplicitly: false, loadExtensionsImplicitly: false, disableDefaultAgents: true },
-      concurrency: { default: 4 },
+      global: {
+        agent: {
+          default: null,
+          forceBackground: false,
+          includeContextFiles: false,
+          systemPromptMode: "custom",
+          defaultThinking: "high",
+          defaultMaxTurns: 50,
+
+          loadSkillsImplicitly: false,
+          loadExtensionsImplicitly: false,
+          loadToolsImplicitly: false,
+          disableDefaultAgents: true,
+        },
+      },
     });
     const store = new ConfigStore(io);
     expect(store.agent.includeContextFiles).toBe(false);
     expect(store.agent.systemPromptMode).toBe("custom");
     expect(store.agent.defaultThinking).toBe("high");
     expect(store.agent.defaultMaxTurns).toBe(50);
-    expect(store.agent.widgetDescLengthFull).toBe(80);
-    expect(store.agent.widgetDescLengthCompact).toBe(20);
+
     expect(store.agent.loadSkillsImplicitly).toBe(false);
     expect(store.agent.loadExtensionsImplicitly).toBe(false);
+    expect(store.agent.loadToolsImplicitly).toBe(false);
     expect(store.agent.disableDefaultAgents).toBe(true);
   });
 
@@ -446,6 +864,7 @@ describe("ConfigStore agent properties", () => {
     store.mutate.agent.setDefaultMaxTurns(30);
     store.mutate.agent.setLoadSkillsImplicitly(false);
     store.mutate.agent.setLoadExtensionsImplicitly(false);
+    store.mutate.agent.setLoadToolsImplicitly(false);
     store.mutate.agent.setDisableDefaultAgents(true);
 
     expect(store.agent.includeContextFiles).toBe(false);
@@ -454,33 +873,15 @@ describe("ConfigStore agent properties", () => {
     expect(store.agent.defaultMaxTurns).toBe(30);
     expect(store.agent.loadSkillsImplicitly).toBe(false);
     expect(store.agent.loadExtensionsImplicitly).toBe(false);
+    expect(store.agent.loadToolsImplicitly).toBe(false);
     expect(store.agent.disableDefaultAgents).toBe(true);
-    expect(saves).toHaveLength(7);
-  });
-
-  it("setDescLengthFull/Compact persist and sync widget", () => {
-    const { io, saves } = memIO();
-    const { w, calls } = widgetStub();
-    const store = new ConfigStore(io);
-    store.setDeps({ widget: w });
-    calls.length = 0;
-    saves.length = 0;
-
-    store.mutate.widget.setDescLengthFull(80);
-    expect(store.agent.widgetDescLengthFull).toBe(80);
-    expect(saves).toHaveLength(1);
-    expect(calls).toContain("setDescLengthFull:80");
-
-    calls.length = 0;
-    saves.length = 0;
-    store.mutate.widget.setDescLengthCompact(20);
-    expect(store.agent.widgetDescLengthCompact).toBe(20);
-    expect(saves).toHaveLength(1);
-    expect(calls).toContain("setDescLengthCompact:20");
+    expect(saves).toHaveLength(8);
   });
 
   it("setDefaultThinking/MaxTurns(undefined) removes the field", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, defaultThinking: "high", defaultMaxTurns: 50 }, concurrency: { default: 4 } });
+    const { io } = memIO({
+      global: { agent: { default: null, forceBackground: false, defaultThinking: "high", defaultMaxTurns: 50 } },
+    });
     const store = new ConfigStore(io);
     store.mutate.agent.setDefaultThinking(undefined);
     store.mutate.agent.setDefaultMaxTurns(undefined);
@@ -490,61 +891,108 @@ describe("ConfigStore agent properties", () => {
     expect(store.agentConfigSnapshot().defaultMaxTurns).toBeUndefined();
   });
 
-  it("clearAllModelOverrides preserves all agent properties", () => {
+  it("clearAllModelOverrides preserves all non-model agent properties", () => {
     const { io } = memIO({
-      agent: { default: "keep", forceBackground: true, includeContextFiles: false, systemPromptMode: "custom", defaultThinking: "low", defaultMaxTurns: 25, widgetDescLengthFull: 80, widgetDescLengthCompact: 20, loadSkillsImplicitly: false, loadExtensionsImplicitly: false, disableDefaultAgents: true, showTools: false, Explore: "m1" },
-      concurrency: { default: 4 },
+      global: {
+        agent: {
+          default: "keep",
+          forceBackground: true,
+          includeContextFiles: false,
+          systemPromptMode: "custom",
+          defaultThinking: "low",
+          defaultMaxTurns: 25,
+          loadSkillsImplicitly: false,
+          loadExtensionsImplicitly: false,
+          loadToolsImplicitly: false,
+          disableDefaultAgents: true,
+          showTools: false,
+          Explore: "m1",
+        },
+      },
     });
     const store = new ConfigStore(io);
     store.mutate.agent.clearAllModelOverrides();
     const snap = store.agentConfigSnapshot();
     expect(snap.includeContextFiles).toBe(false);
     expect(snap.systemPromptMode).toBe("custom");
-    expect(snap.defaultThinking).toBe("low");
-    expect(snap.defaultMaxTurns).toBe(25);
-    expect(snap.widgetDescLengthFull).toBe(80);
-    expect(snap.widgetDescLengthCompact).toBe(20);
+    // The model family is part of the cleared set now.
+    expect(snap.defaultThinking).toBeUndefined();
+    expect(snap.defaultMaxTurns).toBeUndefined();
+    expect(snap.default).toBeNull();
+
     expect(snap.loadSkillsImplicitly).toBe(false);
     expect(snap.loadExtensionsImplicitly).toBe(false);
+    expect(snap.loadToolsImplicitly).toBe(false);
     expect(snap.disableDefaultAgents).toBe(true);
     expect(snap.showTools).toBe(false);
     expect(snap.Explore).toBeUndefined();
   });
+});
 
-  it("reload syncs desc length settings to widget", () => {
-    const { io, current } = memIO();
-    const { w, calls } = widgetStub();
+/* ------------------------------------------------------------------ */
+/*  exposeDescriptions (Agent tool schema listing, non-model key)      */
+/* ------------------------------------------------------------------ */
+
+describe("ConfigStore exposeDescriptions", () => {
+  it("defaults to false", () => {
+    const store = new ConfigStore(minimalIO());
+    expect(store.agent.exposeDescriptions).toBe(false);
+  });
+
+  it("resolves a configured true value from the global layer", () => {
+    const { io } = memIO({ global: { agent: { exposeDescriptions: true } } });
     const store = new ConfigStore(io);
-    store.setDeps({ widget: w });
-    calls.length = 0;
-    current().agent.widgetDescLengthFull = 100;
-    current().agent.widgetDescLengthCompact = 15;
-    store.reload();
-    expect(calls).toContain("setDescLengthFull:100");
-    expect(calls).toContain("setDescLengthCompact:15");
+    expect(store.agent.exposeDescriptions).toBe(true);
+  });
+
+  it("setExposeDescriptions persists to the global layer", () => {
+    const { io, saves, global } = memIO();
+    const store = new ConfigStore(io);
+    store.mutate.agent.setExposeDescriptions(true);
+    expect(store.agent.exposeDescriptions).toBe(true);
+    expect(global().agent!.exposeDescriptions).toBe(true);
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("global");
+    store.mutate.agent.setExposeDescriptions(false);
+    expect(global().agent!.exposeDescriptions).toBe(false);
+  });
+
+  it("survives clearAllModelOverrides (dedicated non-model key test)", () => {
+    const { io } = memIO({
+      global: { agent: { default: "anthropic/claude", exposeDescriptions: true, Explore: "m1" } },
+    });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearAllModelOverrides();
+    expect(store.agentConfigSnapshot().exposeDescriptions).toBe(true);
+    expect(store.agent.exposeDescriptions).toBe(true);
+    expect(store.agentConfigSnapshot().Explore).toBeUndefined();
   });
 });
 
 /* ------------------------------------------------------------------ */
-/*  Lifecycle                                                           */
+/*  Lifecycle                                                          */
 /* ------------------------------------------------------------------ */
 
 describe("ConfigStore lifecycle", () => {
   it("reload re-reads disk and resets session overrides", () => {
-    const { io, current } = memIO();
+    const { io, global } = memIO();
     const store = new ConfigStore(io);
     store.mutate.session.setOverride("Explore", "session/explore");
+    store.mutate.concurrency.setDefault(9, "session");
     store.mutate.agent.setGraceTurns(11);
 
-    current().agent.graceTurns = 5;
+    global().agent!.graceTurns = 5;
     store.reload();
 
     expect(store.agent.graceTurns).toBe(5);
     expect(store.sessionModelOverride("Explore")).toBeNull();
+    expect(store.concurrency.default).toBe(4);
   });
 
   it("reload re-syncs deps", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, showCost: true, widgetCompact: true }, concurrency: { default: 4 } });
+    const { io } = memIO({
+      global: { agent: { default: null, forceBackground: false, showCost: true, widgetCompact: true } },
+    });
     const { w, calls } = widgetStub();
     const store = new ConfigStore(io);
     store.setDeps({ widget: w });
@@ -555,12 +1003,23 @@ describe("ConfigStore lifecycle", () => {
   });
 
   it("setDeps re-syncs widget settings from current config", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, widgetMaxLines: 30, showCost: true }, concurrency: { default: 4 } });
+    const { io } = memIO({
+      global: {
+        agent: {
+          default: null,
+          forceBackground: false,
+          widgetMaxLines: 30,
+          showCost: true,
+          finishedRetentionMinutes: 3,
+        },
+      },
+    });
     const { w, calls } = widgetStub();
     const store = new ConfigStore(io);
     store.setDeps({ widget: w });
     expect(calls).toContain("setMaxLines:30");
     expect(calls).toContain("setShowCost:true");
+    expect(calls).toContain("setFinishedRetentionMinutes:3");
   });
 
   it("dispose drops deps so mutations no longer sync", () => {
@@ -576,152 +1035,146 @@ describe("ConfigStore lifecycle", () => {
 });
 
 /* ------------------------------------------------------------------ */
-/*  notifyToolsExpanded                                                 */
+/*  AgentStatus settled limit (agentStatusLimit)                       */
 /* ------------------------------------------------------------------ */
 
-describe("ConfigStore notifyToolsExpanded", () => {
-  it("toggles widget compact mode only when shortcut is enabled and compact is off", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, widgetShortcut: true, widgetCompact: false }, concurrency: { default: 4 } });
-    const { w, calls } = widgetStub();
-    const store = new ConfigStore(io);
-    store.setDeps({ widget: w });
-
-    store.notifyToolsExpanded(false); // initial transition from undefined -> ignored
-    calls.length = 0;
-    store.notifyToolsExpanded(true); // expanded -> full
-    store.notifyToolsExpanded(false); // collapsed -> compact
-    expect(calls).toContain("setCompactMode:true");
+describe("AgentStatus settled limit resolution", () => {
+  it("unset, 0, and negative values resolve to the auto default (2 × concurrency.default)", () => {
+    for (const edited of [undefined, 0, -5] as Array<number | undefined>) {
+      const { io } = memIO(edited === undefined ? {} : { global: { agent: { agentStatusLimit: edited } } });
+      const store = new ConfigStore(io);
+      // concurrency.default bakes at 4, so the auto limit is 8 — derived, never a literal.
+      expect(store.agent.agentStatusLimit).toBe(8);
+    }
   });
 
-  it("is a no-op when widgetShortcut is disabled", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, widgetShortcut: false }, concurrency: { default: 4 } });
-    const { w, calls } = widgetStub();
-    const store = new ConfigStore(io);
-    store.setDeps({ widget: w });
-    calls.length = 0;
-    store.notifyToolsExpanded(true);
-    store.notifyToolsExpanded(false);
-    expect(calls).toHaveLength(0);
+  it("an explicit value ≥ 1 overrides the auto default", () => {
+    for (const explicit of [1, 12]) {
+      const { io } = memIO({ global: { agent: { agentStatusLimit: explicit } } });
+      const store = new ConfigStore(io);
+      expect(store.agent.agentStatusLimit).toBe(explicit);
+    }
   });
 
-  it("is a no-op when widgetCompact is forced on", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, widgetShortcut: true, widgetCompact: true }, concurrency: { default: 4 } });
-    const { w, calls } = widgetStub();
-    const store = new ConfigStore(io);
-    store.setDeps({ widget: w });
-    calls.length = 0;
-    store.notifyToolsExpanded(true);
-    store.notifyToolsExpanded(false);
-    expect(calls).toHaveLength(0);
-  });
-});
-
-/* ------------------------------------------------------------------ */
-/*  show* stats visibility                                               */
-/* ------------------------------------------------------------------ */
-
-describe("ConfigStore show* stats visibility", () => {
-  it("all show* keys default to true", () => {
-    const store = new ConfigStore(memIO().io);
-    expect(store.agent.showTools).toBe(true);
-    expect(store.agent.showTurns).toBe(true);
-    expect(store.agent.showInput).toBe(true);
-    expect(store.agent.showOutput).toBe(true);
-    expect(store.agent.showContext).toBe(true);
-    expect(store.agent.showTime).toBe(true);
+  it("the auto default tracks the session-effective concurrency default", () => {
+    const store = new ConfigStore(minimalIO());
+    store.mutate.concurrency.setDefault(6, "session");
+    expect(store.agent.agentStatusLimit).toBe(12);
   });
 
-  it("configured false values are respected", () => {
-    const { io } = memIO({
-      agent: { default: null, forceBackground: false, showTools: false, showTurns: false, showInput: false, showOutput: false, showContext: false, showTime: false },
-      concurrency: { default: 4 },
-    });
-    const store = new ConfigStore(io);
-    expect(store.agent.showTools).toBe(false);
-    expect(store.agent.showTurns).toBe(false);
-    expect(store.agent.showInput).toBe(false);
-    expect(store.agent.showOutput).toBe(false);
-    expect(store.agent.showContext).toBe(false);
-    expect(store.agent.showTime).toBe(false);
-  });
-
-  it("setShowTools persists and syncs to widget", () => {
-    const { io, saves } = memIO();
-    const { w, calls } = widgetStub();
-    const store = new ConfigStore(io);
-    store.setDeps({ widget: w });
-    calls.length = 0;
-    saves.length = 0;
-
-    store.mutate.agent.setShowTools(false);
-    expect(store.agent.showTools).toBe(false);
-    expect(saves).toHaveLength(1);
-    expect(calls.some(c => c.startsWith("setStatsVisibility:" ))).toBe(true);
-  });
-
-  it("reload syncs stats visibility to widget", () => {
-    const { io } = memIO({ agent: { default: null, forceBackground: false, showTools: false }, concurrency: { default: 4 } });
-    const { w, calls } = widgetStub();
-    const store = new ConfigStore(io);
-    store.setDeps({ widget: w });
-    calls.length = 0;
-    store.reload();
-    expect(calls.some(c => c.startsWith("setStatsVisibility:" ))).toBe(true);
-  });
-});
-
-/* ------------------------------------------------------------------ */
-/*  outputThinkingBufferSize                                            */
-/* ------------------------------------------------------------------ */
-
-describe("ConfigStore outputThinkingBufferSize", () => {
-  it("defaults to 0 when absent", () => {
-    const store = new ConfigStore(memIO().io);
-    expect(store.agent.outputThinkingBufferSize).toBe(0);
-  });
-
-  it("returns configured value when present", () => {
-    const { io } = memIO({
-      agent: { default: null, forceBackground: false, outputThinkingBufferSize: 80 },
-      concurrency: { default: 4 },
-    });
-    const store = new ConfigStore(io);
-    expect(store.agent.outputThinkingBufferSize).toBe(80);
-  });
-
-  it("setOutputThinkingBufferSize persists value", () => {
+  it("setAgentStatusLimit persists the value and resolves it", () => {
     const { io, saves } = memIO();
     const store = new ConfigStore(io);
-    saves.length = 0;
-
-    store.mutate.agent.setOutputThinkingBufferSize(200);
-    expect(store.agent.outputThinkingBufferSize).toBe(200);
+    store.mutate.agent.setAgentStatusLimit(15);
+    expect(store.agent.agentStatusLimit).toBe(15);
     expect(saves).toHaveLength(1);
-    expect(saves[0].agent.outputThinkingBufferSize).toBe(200);
+    expect(saves[0].config.agent!.agentStatusLimit).toBe(15);
   });
 
-  it("setOutputThinkingBufferSize(0) persists and clears the setting", () => {
-    const { io } = memIO({
-      agent: { default: null, forceBackground: false, outputThinkingBufferSize: 80 },
-      concurrency: { default: 4 },
-    });
+  it("setAgentStatusLimit(0) stores 0, resolving to auto", () => {
+    const { io, saves } = memIO();
     const store = new ConfigStore(io);
-    expect(store.agent.outputThinkingBufferSize).toBe(80);
-
-    store.mutate.agent.setOutputThinkingBufferSize(0);
-    expect(store.agent.outputThinkingBufferSize).toBe(0);
-    expect(store.agentConfigSnapshot().outputThinkingBufferSize).toBe(0);
+    store.mutate.agent.setAgentStatusLimit(0);
+    expect(store.agent.agentStatusLimit).toBe(8);
+    expect(saves[0].config.agent!.agentStatusLimit).toBe(0);
   });
 
-  it("clearAllModelOverrides preserves outputThinkingBufferSize", () => {
+  it("setAgentStatusLimit clamps values below 1 to 0 (auto)", () => {
+    // Fractional limits (menu allows decimals) are not a meaningful stored state:
+    // 0 is the canonical auto marker, matching the menu's "0" display.
+    for (const belowOne of [-3, 0.5]) {
+      const { io, saves } = memIO();
+      const store = new ConfigStore(io);
+      store.mutate.agent.setAgentStatusLimit(belowOne);
+      expect(saves[0].config.agent!.agentStatusLimit).toBe(0);
+      expect(store.agent.agentStatusLimit).toBe(8);
+    }
+  });
+
+  it("clearAllModelOverrides preserves agentStatusLimit (non-model key)", () => {
     const { io } = memIO({
-      agent: { default: "keep", forceBackground: true, outputThinkingBufferSize: 500, Explore: "m1" },
-      concurrency: { default: 4 },
+      global: { agent: { default: "g", Explore: "g/explore", agentStatusLimit: 12, forceBackground: true } },
     });
     const store = new ConfigStore(io);
     store.mutate.agent.clearAllModelOverrides();
-    const snap = store.agentConfigSnapshot();
-    expect(snap.outputThinkingBufferSize).toBe(500);
-    expect(snap.Explore).toBeUndefined();
+    expect(store.agentConfigSnapshot().agentStatusLimit).toBe(12);
+    expect(store.agentConfigSnapshot().Explore).toBeUndefined();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  Compact conversation viewer preferences (global-only keys)         */
+/* ------------------------------------------------------------------ */
+
+describe("ConfigStore compact conversation viewer preferences", () => {
+  it("defaults compact tool calls on and ungrouped tools to the shipped exclusions", () => {
+    const store = new ConfigStore(minimalIO());
+    expect(store.agent.compactToolCalls).toBe(true);
+    expect(store.agent.ungroupedTools).toEqual([
+      "write",
+      "edit",
+      "replace",
+      "bash",
+      "codemode",
+      "Agent",
+      "StopAgent",
+      "MessageAgent",
+    ]);
+  });
+
+  it("bakes both defaults into the raw shape, so a raw read is not the opposite of the preference", () => {
+    const store = new ConfigStore(minimalIO());
+    const raw = store.agentConfigSnapshot();
+
+    expect(raw.compactToolCalls).toBe(true);
+    expect(raw.ungroupedTools).toEqual(store.agent.ungroupedTools);
+  });
+
+  it("keeps the normal viewer for an explicit compactToolCalls: false", () => {
+    const { io } = memIO({ global: { agent: { compactToolCalls: false } } });
+    expect(new ConfigStore(io).agent.compactToolCalls).toBe(false);
+  });
+
+  it("reads an explicit empty ungrouped list as no exclusions, not as the defaults", () => {
+    const { io } = memIO({ global: { agent: { ungroupedTools: [] } } });
+    expect(new ConfigStore(io).agent.ungroupedTools).toEqual([]);
+  });
+
+  it("setCompactToolCalls persists to the global layer", () => {
+    const { io, saves, global } = memIO();
+    const store = new ConfigStore(io);
+    store.mutate.agent.setCompactToolCalls(true);
+    expect(store.agent.compactToolCalls).toBe(true);
+    expect(saves).toHaveLength(1);
+    expect(saves[0].layer).toBe("global");
+    expect(global().agent!.compactToolCalls).toBe(true);
+    expect(new ConfigStore(io).agent.compactToolCalls).toBe(true); // a fresh store, i.e. a restart
+    store.mutate.agent.setCompactToolCalls(false);
+    expect(global().agent!.compactToolCalls).toBe(false);
+    expect(new ConfigStore(io).agent.compactToolCalls).toBe(false);
+  });
+
+  it("setUngroupedTools persists the name list, an empty list included, and reload keeps it", () => {
+    const { io, global } = memIO();
+    const store = new ConfigStore(io);
+    store.mutate.agent.setUngroupedTools(["Read", "my_custom_tool"]);
+    expect(store.agent.ungroupedTools).toEqual(["Read", "my_custom_tool"]);
+    expect(global().agent!.ungroupedTools).toEqual(["Read", "my_custom_tool"]);
+    expect(new ConfigStore(io).agent.ungroupedTools).toEqual(["Read", "my_custom_tool"]);
+
+    store.mutate.agent.setUngroupedTools([]);
+    expect(global().agent!.ungroupedTools).toEqual([]);
+    expect(new ConfigStore(io).agent.ungroupedTools).toEqual([]);
+  });
+
+  it("survives clearAllModelOverrides (dedicated non-model key test)", () => {
+    const { io } = memIO({
+      global: { agent: { default: "g", Explore: "g/explore", compactToolCalls: false, ungroupedTools: ["read"] } },
+    });
+    const store = new ConfigStore(io);
+    store.mutate.agent.clearAllModelOverrides();
+    expect(store.agent.compactToolCalls).toBe(false);
+    expect(store.agent.ungroupedTools).toEqual(["read"]);
+    expect(store.agentConfigSnapshot().Explore).toBeUndefined();
   });
 });
